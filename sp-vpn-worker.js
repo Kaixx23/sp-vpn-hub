@@ -746,7 +746,7 @@ export function checkProfile(y, opts = {}) {
   // 1. No geodata dependency. GEOIP rules + fallback-filter.geoip force the
   //    core to download geoip.metadb *through the network the user cannot
   //    reach yet* — which surfaces as a timeout on import, not an error.
-  if (!supplierPolicy && !cn && (/(^|\n)\s*-\s*GEOIP,/.test(y) || /geoip:\s*true/.test(y))) {
+  if (!supplierPolicy && !cn && (/(^|\n)\s*-\s*GEOIP,/.test(y) || /geoip"?\s*:\s*true/.test(y))) {
     bad("needs-geoip", "profile requires a GeoIP download before first connection");
   }
   if (!supplierPolicy && cn && !/-\s*GEOIP,CN,DIRECT/.test(y)) bad("cn-missing-geoip", "?cn=1 profile lost its GEOIP,CN rule");
@@ -761,8 +761,14 @@ export function checkProfile(y, opts = {}) {
 
   // 3. Without this the node hostnames are resolved with the entries above,
   //    and a user editing `nameserver` breaks the tunnel. Its absence is the
-  //    classic "imported fine, every node times out".
-  if (!supplierPolicy && !/^[ ]*proxy-server-nameserver:/m.test(y)) bad("no-proxy-nameserver", "missing dns.proxy-server-nameserver");
+  //    classic "imported fine, every node times out". Enforced for EVERY
+  //    profile shape: the ?policy=supplier path writes `dns` as inline JSON, so
+  //    the key shows up as `"proxy-server-nameserver":` instead of a YAML key
+  //    line — either counts, neither is excused (extractSupplierPolicy refuses
+  //    a panel policy without the key, so this cannot fault a served profile).
+  if (!/^[ ]*proxy-server-nameserver:/m.test(y) && !/"proxy-server-nameserver"\s*:/.test(y)) {
+    bad("no-proxy-nameserver", "missing dns.proxy-server-nameserver");
+  }
   // 3b. Latency display: a group of nodes with no `url:` gives the app nothing
   // to measure with (the core will not probe a select group at all, and reports
   // no testUrl for it), so every country shows a blank and the customer reads
@@ -1412,8 +1418,20 @@ const safeExpect = (v) => {
   return parts.length && parts.every((p) => /^(\d{3}|\d{3}-\d{3}|\dxx)$/.test(p)) ? parts.join(",") : null;
 };
 
+// ?policy=supplier is the ONLY way to hand out the verified panel's own DNS and
+// routing (supplier-policy.js). The DEFAULT is deliberately the converter's
+// geo-free global profile — see PROFILE GUARD above. The panel policy is
+// China-oriented (CN resolvers + GeoIP/GeoSite): on 2026-12-14 it was the
+// default for a month and reproduced exactly the incident this guard exists
+// for (imports stalling on geodata downloads, node lookups timing out outside
+// China, Karing included). ?policy=global stays accepted as an explicit
+// no-op opt-out for links that were distributed while it was the default.
+const wantsSupplierPolicy = (url) => String(url.searchParams.get("policy") || "").toLowerCase() === "supplier";
+// What DNS/routing did this response actually get? Readable from a screenshot.
+const dnsRouting = (supplierPolicy, url) => (supplierPolicy ? "supplier" : isCn(url) ? "cn" : "global");
+
 const yamlOpts = (url, skipped) => ({
-  cn: url.searchParams.get("policy") !== "global" && isCn(url),
+  cn: isCn(url),
   remember: isOn(url.searchParams.get("remember")),
   health: url.searchParams.get("health") || "",
   expect: url.searchParams.get("expect") || "",
@@ -2083,7 +2101,7 @@ export default {
         if (!tok) return json({ ...out, error: "add ?t=<your token> for a full profile check" }, 400);
         const t0 = Date.now();
         try {
-          const [all, supplierPolicy] = await Promise.all([getDecoded(tok), url.searchParams.get("policy") === "global" ? null : getSupplierPolicy(tok)]);
+          const [all, supplierPolicy] = await Promise.all([getDecoded(tok), wantsSupplierPolicy(url) ? getSupplierPolicy(tok) : null]);
           const { status, links, proxies } = all;
           out.supplierMs = Date.now() - t0;
           out.nodes = { shareLinks: links.length, clashUsable: proxies.length, unsupported: links.length - proxies.length };
@@ -2104,7 +2122,7 @@ export default {
             bytes: y.length,
             proxies: names.length,
             duplicateNames: names.length - new Set(names).size,
-            needsGeoipDownload: supplierPolicy ? true : /GEOIP|geoip:/.test(y),
+            needsGeoipDownload: /GEOIP|geoip"?\s*:/.test(y),
             resolvers: supplierPolicy ? supplierPolicy.dns.nameserver : (y.match(/^  nameserver: .*$/m) || [""])[0].trim(),
             // Full guard against the profile THIS student would receive, so a
             // report of "it times out in Clash" names the reason or rules it out.
@@ -2159,14 +2177,14 @@ export default {
           accept: request.headers.get("accept") || "",
           ext: seg.ext,
         });
-        const [all, supplierPolicy] = await Promise.all([getDecoded(tok), wantsYaml && url.searchParams.get("policy") !== "global" ? getSupplierPolicy(tok) : null]);
+        const [all, supplierPolicy] = await Promise.all([getDecoded(tok), wantsYaml && wantsSupplierPolicy(url) ? getSupplierPolicy(tok) : null]);
         if (!all.links.length) return plainErr("No nodes found in that link.");
         const { status, links, proxies } = filterNodes(all, url);
         if (!links.length) return plainErr(FILTERED_OUT, 400);
         const extra = subHeaders(status, `${host}/q/${tok}`);
         if (wantsYaml) {
           if (!proxies.length) return plainErr("No vless://, vmess:// or trojan:// nodes found in that link — Clash apps can't use it.");
-          return yamlRes(buildYaml(status, proxies, brand, { ...yamlOpts(url, skippedNodeNames(links, proxies)), supplierPolicy }), { ...extra, "X-SPVPN-DNS-Routing": supplierPolicy ? "supplier" : "converter-fallback" });
+          return yamlRes(buildYaml(status, proxies, brand, { ...yamlOpts(url, skippedNodeNames(links, proxies)), supplierPolicy }), { ...extra, "X-SPVPN-DNS-Routing": dnsRouting(supplierPolicy, url) });
         }
         return plain(btoa(unescape(encodeURIComponent(buildShare(status, links, brand)))), extra);
       }
@@ -2177,14 +2195,14 @@ export default {
         // lookup would fail on "<tok>.yaml" and the app shows a timeout.
         const tok = splitExt(m[1]).name;
         const brand = url.searchParams.get("brand") || "SP VPN";
-        const [all, supplierPolicy] = await Promise.all([getDecoded(tok), url.searchParams.get("policy") === "global" ? null : getSupplierPolicy(tok)]);
+        const [all, supplierPolicy] = await Promise.all([getDecoded(tok), wantsSupplierPolicy(url) ? getSupplierPolicy(tok) : null]);
         const { status, links, proxies } = filterNodes(all, url);
         // Distinguish "the filter matched nothing" from "this subscription has
         // nothing Clash can use" — the first is the customer's own parameter and
         // needs a 400 with the reason, the second is the supplier's data.
         if (all.links.length && !links.length) return plainErr(FILTERED_OUT, 400);
         if (!proxies.length) return plainErr("No vless://, vmess:// or trojan:// nodes found in that link — Clash apps can't use it.");
-        return yamlRes(buildYaml(status, proxies, brand, { ...yamlOpts(url, skippedNodeNames(links, proxies)), supplierPolicy }), { ...subHeaders(status, `${host}/q/${tok}`), "X-SPVPN-DNS-Routing": supplierPolicy ? "supplier" : "converter-fallback" });
+        return yamlRes(buildYaml(status, proxies, brand, { ...yamlOpts(url, skippedNodeNames(links, proxies)), supplierPolicy }), { ...subHeaders(status, `${host}/q/${tok}`), "X-SPVPN-DNS-Routing": dnsRouting(supplierPolicy, url) });
       }
       if ((m = path.match(/^\/share\/([^/]+)$/))) {
         const brand = url.searchParams.get("brand") || "SP VPN";
