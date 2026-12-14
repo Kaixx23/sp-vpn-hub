@@ -30,6 +30,17 @@ export function extractSupplierPolicy(text, source) {
     if (!doc || typeof doc !== 'object' || !doc.dns || typeof doc.dns !== 'object' || Array.isArray(doc.dns) ||
         !Array.isArray(doc.rules) || !doc.rules.length || doc.rules.length > 2000 || !Array.isArray(doc['proxy-groups'])) return null;
     if (Object.keys(doc.dns).some(k => !DNS_KEYS.has(k))) return null;
+    // Node hostnames must have their own resolver path. Without
+    // `proxy-server-nameserver`, mihomo resolves the PROXY hosts with
+    // `nameserver` — so a panel profile aimed at Chinese ISPs makes every node
+    // lookup hang on networks that cannot reach those resolvers (the classic
+    // "imported fine, every node times out"). An opt-in policy may be
+    // China-oriented, but not structurally hostile: without this key, fall
+    // back to the converter policy. And a dns block with neither `nameserver`
+    // nor `fallback` is not a loadable mihomo config at all.
+    const psn = doc.dns['proxy-server-nameserver'];
+    const hasPsn = typeof psn === 'string' ? psn.trim().length > 0 : Array.isArray(psn) && psn.length > 0;
+    if (!hasPsn || (!doc.dns.nameserver && !doc.dns.fallback)) return null;
     const root = doc['proxy-groups'].find(g => g && g.type === 'select' && typeof g.name === 'string');
     if (!root || !root.name || root.name.includes(',')) return null;
     const u = new URL(source);
