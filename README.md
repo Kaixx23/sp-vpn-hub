@@ -310,18 +310,18 @@ we simply did not ship — that gap was real, and is now closed:
 | key | panel | us | |
 | --- | --- | --- | --- |
 | `ipv6`, `dns.ipv6` | `true` | **were `false`** → now `true` | fixed. `false` came in with the geo-free profile with the reason "no v6 lookups against v4-only nodes", which was wrong: proxied destinations are resolved by the *node*, so the flag never governed node connectivity — it decides AAAA records and local/DIRECT traffic, which is what these same handsets already do on the panel's file. |
-| `dns.respect-rules` | `true` | absent → now `true` | fixed, and it is not cosmetic: with `fake-ip` on, a domain matched by a DIRECT rule needs this to return its real address instead of a 198.18.x fake-ip — the classic "fake-ip broke my LAN/CN app", and live on the `?cn=1` profile where `GEOIP,CN,DIRECT` exists. |
+| `dns.respect-rules` | `true` | absent → now `true` | fixed, and it is not cosmetic: with `fake-ip` on, a domain matched by a DIRECT rule needs this to return its real address instead of a 198.18.x fake-ip. This matters for the default profile's Chinese app rules as well as the `?cn=1` profile. |
 | `dns.use-hosts` | `true` | absent → now `true` | fixed, local /etc/hosts entries win. |
 | `bind-address` | `'*'` | absent (mihomo's default) → now written out | cosmetic parity. |
 | `mixed-port`/`allow-lan`/`mode`/`log-level`/`unified-delay`/`tcp-concurrent`/`enhanced-mode`/`fake-ip-range` | — | identical | ✓ |
 | `external-controller` | `127.0.0.1:9090` | **absent on purpose** | we never open a control API on a customer's machine from a file we push. Deliberate security deviation — do not treat it as a parity gap. |
-| resolvers (global profile) | CN trio `223.5.5.5/119.29.29.29/114.114.114.114` | `1.1.1.1/8.8.8.8/9.9.9.9` | deliberate: a phone outside China resolves nothing on the CN trio. `?cn=1` opts into the CN trio + DoH fallback. |
+| resolvers (global profile) | CN trio `223.5.5.5/119.29.29.29/114.114.114.114` | `1.1.1.1/8.8.8.8/9.9.9.9` for node hosts; app-domain `nameserver-policy` uses `223.5.5.5/119.29.29.29` | keeps node resolution reachable worldwide while domestic app DNS uses China-reachable resolvers; `?cn=1` applies the CN trio globally + DoH fallback. |
 | `dns.fallback-filter` | `{geoip: true, geosite: [gfw], …}` | `geoip: CN` on `?cn=1` only, none globally | deliberate: both need geodata the app would have to download at import — see the geo-free section in *No latency numbers*. |
 | `fake-ip-filter` | absent | present | superset, harmless. |
 | the two quota lines | two extra vless nodes aimed at the same server | a comment, kept out of test groups | deliberate: they are duplicate nodes, and an info row inside a test group reads as a dead node. |
 | groups | **three**: `吹雪云` select (no `url`, so no latency on the top group), `自动选择` url-test 86400, `故障转移` fallback 7200 | **six**: `🚀 SP VPN` + `⚡ Auto Speed` + `🔁 Failover` + `📱 移动专线` + `📡 电信专线` + `🇨🇳 Direct` | the product. Probe policy is the panel's own numbers (gstatic 204, 86400/7200, no `lazy`, no `tolerance`, no `expected-status`), pinned by 92 checks in `test/profile-guard.test.mjs`. We add the `url` the panel's top group lacks — that missing `url` is the "no latency numbers" complaint. |
 | quota rows inside test groups | yes: `剩余流量`/`套餐到期` are the **first two members** of `自动选择` and `故障转移`, so mihomo's initial pick before the first probe round is an info row | kept out of every test group (they stay listed under `🚀 SP VPN`, like the panel lists them) | deliberate — same "info row looks like a dead node" guard as `info-in-test`. Consequence worth knowing: on the panel's own file the auto group can *start* on the quota node. |
-| `rules:` | ~250 hand-curated lines: Google DNS + Telegram ranges → the tunnel, Apple/CDN/`mzstatic`/`aaplimg` → DIRECT, the usual Chinese-site DIRECT block (bilibili/qq/163/taobao/`microsoft.com`/`office.com`/`speedtest.net`…), then `DOMAIN-SUFFIX,cn` + `DOMAIN-KEYWORD,-cn` + `GEOIP,CN,DIRECT`, `MATCH,吹雪云` | global: private/LAN only, then `MATCH,🚀 SP VPN`. `&cn=1`: `GEOIP,PRIVATE` + `DOMAIN-SUFFIX,cn` + `GEOIP,CN,DIRECT`, then `MATCH` | the biggest real behavioural difference, and it is the geo-free design: no curated lists to maintain, nothing that needs geodata before the profile works. Everything non-private goes through the tunnel on the global profile; a customer in China who wants CN sites direct uses `&cn=1`. Their `smartdns吹雪云.com` line — a template-substitution artifact in *their* file — is a good illustration of what maintaining that list costs. |
+| `rules:` | ~250 hand-curated lines: Google DNS + Telegram ranges → the tunnel, Apple/CDN/`mzstatic`/`aaplimg` → DIRECT, Chinese apps/sites → DIRECT, then `GEOIP,CN,DIRECT`, `MATCH,吹雪云` | global: private/LAN + `.cn` and common China app domains (WeChat/QQ/Alipay/Taobao and other popular services) → DIRECT, then `MATCH,🚀 SP VPN`. `&cn=1` adds `GEOIP,PRIVATE` + `GEOIP,CN,DIRECT` for comprehensive IP-based China routing. | We keep direct handling for essential Chinese apps in the geo-free default, so fresh Clash Meta installs do not need a GeoIP/GeoSite download. A scoped `nameserver-policy` resolves those domains and `.cn` with AliDNS/DNSPod, while node hostnames retain globally reachable resolvers. The app-domain list is intentionally finite; use `&cn=1` for broad IP-based domestic routing. |
 | `rule-providers` / ad-blocking | **none** in the subscription (their `proxy-groups:` is followed straight by `rules:`) | none | parity. Neither file blocks ads; anyone telling a customer this link blocks ads is describing a different template. |
 
 So: **which server a customer reaches, and how that connection is negotiated, is
@@ -653,10 +653,17 @@ There are only three possible causes, and each has a switch:
    fast inside China; anywhere else they are slow or dropped, and since mihomo
    resolves the node hostnames with them, *every* connection and latency test
    times out even though the profile imported fine. The default profile now
-   uses `1.1.1.1 / 8.8.8.8 / 9.9.9.9` and sets `proxy-server-nameserver`.
+   uses `1.1.1.1 / 8.8.8.8 / 9.9.9.9` for node hostnames and sets
+   `proxy-server-nameserver`. China app domains and `.cn` are scoped separately
+   through `nameserver-policy` to AliDNS/DNSPod.
 
-   Really on a Chinese ISP? Append **`&cn=1`** to get the old CN-optimized
-   profile (CN resolvers, `GEOIP,CN,DIRECT`, background geodata updates).
+   **Chinese apps not connecting in Clash Meta?** The default profile now sends
+   `.cn` domains and common WeChat/QQ/Alipay/Taobao and other China-app domains
+   DIRECT, resolves them with China-reachable DNS, and honors those DIRECT rules
+   through `dns.respect-rules` even with fake-IP enabled. This intentionally
+   does not need a GeoIP/GeoSite database. Append **`&cn=1`** for comprehensive
+   IP-based China routing (`GEOIP,CN,DIRECT` plus background geodata updates),
+   including domestic services outside the built-in domain list.
 
 ### ⚠️ "My link works in Shadowrocket but times out in Clash" → check the *deployed* build first
 
@@ -689,7 +696,7 @@ self-reporting and externally auditable:
 
 | Signal | What it answers |
 |---|---|
-| `GET /healthz` | `{"ok":true,"profile":"geo-free;global-dns;auto-speed;re-armed;probe-advertised"}` — and **HTTP 503** when the policy regresses, so uptime checks fail on their own. `probe-advertised` is the latency fix: `probe-hidden` means the build is probing mihomo's default URL and the app will show no ping numbers |
+| `GET /healthz` | `{"ok":true,"profile":"geo-free;global-dns;cn-apps-direct;auto-speed;re-armed;probe-advertised;v6-parity"}` — and **HTTP 503** when the policy regresses, so uptime checks fail on their own. `cn-apps-direct` confirms the safe default routing for Chinese apps. `probe-advertised` is the latency fix: `probe-hidden` means the build is probing mihomo's default URL and the app will show no ping numbers |
 | `GET /healthz?full=1` | the whole fingerprint, incl. `problems[]`. Computed by running `buildYaml` on a fixture, so it cannot drift out of sync with a forgotten version bump |
 | `X-SPVPN-Profile` header | on every `/all`, `/sub`, `/sr` response, base64 *and* YAML — the same string, so a customer's screenshot of a response header says which build served them. `STALE:needs-geoip+cn-dns` is the string that means "redeploy me" |
 | `GET /diag?t=<t>` | now carries `deployment` (is this build current?) and `yaml.guard` (is *this student's* profile safe?) |
