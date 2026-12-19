@@ -46,6 +46,9 @@ running build — so the dashboard itself reports when it is serving an older bu
 This branch includes the working business system:
 
 - One-link VPN subscription converter
+- Supplier DNS and routing from the verified panel — **opt-in only** via
+  `&policy=supplier` (2026-12-14: it was briefly the default and destabilised
+  Karing/Clash customers; the default is the geo-free global profile again)
 - Opaque token system so customers cannot decode supplier URLs
 - Customer/admin dashboard
 - Profit / month and per-customer profit tracking
@@ -230,3 +233,19 @@ Regression coverage lives in `test/profile-guard.test.mjs`, including serving th
 actual Clash profile, checking Alipay/WeChat/QQ rules and China DNS policies, and
 ensuring the global profile remains free of GeoIP requirements. Run `npm test`
 when changing `buildYaml` or its profile guard.
+## 2026-12-14 — the panel-policy default was reverted (customer instability)
+
+PR #19 ("Match supplier DNS and routing for Clash profiles") merged into the
+deploy branch on 2026-11-10 and made the verified panel's China-oriented DNS and
+GeoIP/GeoSite routing the **default** for every Clash/Karing YAML customer,
+bypassing the profile guard (`checkProfile` skipped its geodata and resolver
+checks for supplier profiles, so `/healthz` stayed green throughout). Customers
+reported unstable and non-working VPN links — the same "import timeout / every
+node times out" failure the guard exists for, plus flip-flopping profiles whenever
+the per-request policy fetch failed. The fix makes the panel policy **opt-in**
+(`&policy=supplier`), restores the geo-free global profile as the default, keeps
+`&policy=global` as a no-op opt-out for links already distributed, and re-enables
+the `no-proxy-nameserver` guard for every profile shape. Lesson: `/healthz`
+fingerprinting the *converter fixture* cannot see a per-request dynamic policy —
+trust `X-SPVPN-DNS-Routing` / `/diag` on a real customer response instead. See
+README → *Supplier DNS and routing for the verified panel — opt-in only*.
