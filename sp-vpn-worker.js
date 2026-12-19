@@ -396,8 +396,23 @@ function normNet(n, proto) {
 //
 // So: the DEFAULT profile is now geo-free and uses globally reachable
 // resolvers. The old China-optimized profile is still one query-string away
-// (?cn=1) for users who really are on a Chinese ISP.
+// (?cn=1) for users who really are on a Chinese ISP. The geo-free global
+// profile still needs reliable Chinese-app routing: send the common China app
+// domains DIRECT and resolve them with reachable-in-China public DNS, without
+// making every fresh install depend on a GeoIP/GeoSite download.
 // ---------------------------------------------------------------------------
+const CN_DIRECT_SUFFIXES = [
+  // Tencent / WeChat / QQ / WeChat Pay
+  "qq.com", "wechat.com", "weixin.com", "tenpay.com", "qpic.cn", "qlogo.cn", "gtimg.com", "gtimg.cn",
+  // Alibaba / Alipay / Taobao
+  "alipay.com", "alipayobjects.com", "alipaylog.com", "alipaydns.com", "alicdn.com", "aliyuncs.com", "taobao.com", "tmall.com", "tb.cn",
+  // Other widely used China apps and services
+  "baidu.com", "bdstatic.com", "bcebos.com", "bilibili.com", "bilivideo.com", "hdslb.com",
+  "163.com", "126.net", "163yun.com", "jd.com", "360buyimg.com", "douyin.com", "toutiao.com", "snssdk.com", "pstatp.com",
+  "byteimg.com", "bytecdn.cn", "meituan.com", "meituan.net", "dianping.com", "xiaohongshu.com", "xhslink.com",
+  "kuaishou.com", "mi.com", "xiaomi.com", "miui.com", "ctrip.com", "qunar.com",
+];
+const CN_DNS_SUFFIXES = ["cn", ...CN_DIRECT_SUFFIXES];
 function buildYaml(status, proxies, brand, opts = {}) {
   const cn = !!opts.cn;
   // Should the client remember a manually picked node across profile updates?
@@ -531,11 +546,8 @@ function buildYaml(status, proxies, brand, opts = {}) {
     L.push("dns:");
     L.push("  enable: true");
     L.push("  ipv6: true");
-    // Both from the panel, and both about local/DIRECT lookups rather than the
-    // tunnel: use-hosts lets /etc-hosts entries win, respect-rules is what makes a
-    // domain matched by a DIRECT rule get its REAL address instead of a fake-ip —
-    // the classic "fake-ip broke my LAN/CN app" fix, and it matters on the ?cn=1
-    // profile where GEOIP,CN,DIRECT is in play.
+    // `respect-rules` returns real IPs for DIRECT domains under fake-IP; this
+    // is essential for China-app suffix routing as well as the ?cn=1 profile.
     L.push("  use-hosts: true");
     L.push("  respect-rules: true");
     L.push("  enhanced-mode: fake-ip");
@@ -550,20 +562,21 @@ function buildYaml(status, proxies, brand, opts = {}) {
       L.push("    geoip: true");
       L.push("    geoip-code: CN");
     } else {
-      // Plain-UDP public resolvers only: reachable from every country, no DoH/DoT
-      // handshake to stall behind, and no GeoIP database needed.
+      // Public resolvers for worldwide node-host resolution; Chinese app DNS
+      // is scoped below so it can resolve directly on networks filtering these.
       L.push("  default-nameserver: [1.1.1.1, 8.8.8.8, 9.9.9.9]");
       L.push("  nameserver: [1.1.1.1, 8.8.8.8, 9.9.9.9]");
-      // Without this mihomo resolves the NODE hostnames with the entries above
-      // too; naming it explicitly keeps that path working even if a user edits
-      // `nameserver` later. This is the setting whose absence produces the
-      // classic "profile imported, every node times out".
       L.push("  proxy-server-nameserver: [1.1.1.1, 8.8.8.8]");
+    }
+    // Use domestic DNS only for Chinese app domains and .cn; node hostnames
+    // continue to use the resolvers above.
+    L.push("  nameserver-policy:");
+    for (const suffix of CN_DNS_SUFFIXES) {
+      L.push(`    '+.${suffix}': [223.5.5.5, 119.29.29.29]`);
     }
   }
   if (cn && !opts.supplierPolicy) {
-    // GEOIP rules below need the mmdb; let the core refresh it in the
-    // background instead of blocking the first connection.
+    // GEOIP rules below need the mmdb; refresh in the background.
     L.push("geo-auto-update: true");
     L.push("geo-update-interval: 24");
   }
@@ -618,24 +631,29 @@ function buildYaml(status, proxies, brand, opts = {}) {
     for (const parts of opts.supplierPolicy.rules) {
       L.push("  - " + yq(parts.map(part => part === null ? TOP : part).join(",")));
     }
-  } else if (cn) {
-    L.push("  - GEOIP,PRIVATE,DIRECT,no-resolve");
-    L.push("  - DOMAIN-SUFFIX,cn,DIRECT");
-    L.push("  - GEOIP,CN,DIRECT");
   } else {
-    // Same effect as GEOIP,PRIVATE but expressed as literal CIDRs, so the core
-    // never has to fetch a GeoIP database before it can apply the profile.
-    L.push("  - DOMAIN-SUFFIX,lan,DIRECT");
-    L.push("  - DOMAIN-SUFFIX,local,DIRECT");
-    L.push("  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve");
-    L.push("  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve");
-    L.push("  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve");
-    L.push("  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve");
-    L.push("  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve");
-    L.push("  - IP-CIDR6,fc00::/7,DIRECT,no-resolve");
-    L.push("  - IP-CIDR6,fe80::/10,DIRECT,no-resolve");
+    if (cn) {
+      L.push("  - GEOIP,PRIVATE,DIRECT,no-resolve");
+    } else {
+      // Literal private ranges avoid a GeoIP download on fresh imports.
+      L.push("  - DOMAIN-SUFFIX,lan,DIRECT");
+      L.push("  - DOMAIN-SUFFIX,local,DIRECT");
+      L.push("  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve");
+      L.push("  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve");
+      L.push("  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve");
+      L.push("  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve");
+      L.push("  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve");
+      L.push("  - IP-CIDR6,fc00::/7,DIRECT,no-resolve");
+      L.push("  - IP-CIDR6,fe80::/10,DIRECT,no-resolve");
+    }
+    // Common Chinese apps/services work DIRECT without GeoIP/GeoSite data.
+    L.push("  - DOMAIN-SUFFIX,cn,DIRECT");
+    for (const suffix of CN_DIRECT_SUFFIXES) {
+      L.push(`  - DOMAIN-SUFFIX,${suffix},DIRECT`);
+    }
+    if (cn) L.push("  - GEOIP,CN,DIRECT");
+    L.push("  - MATCH," + TOP);
   }
-  if (!opts.supplierPolicy) L.push("  - MATCH," + TOP);
   L.push("proxies:");
   for (const p of branded) {
     const net = normNet(p.net, p.proto);
@@ -749,7 +767,17 @@ export function checkProfile(y, opts = {}) {
   if (!supplierPolicy && !cn && (/(^|\n)\s*-\s*GEOIP,/.test(y) || /geoip"?\s*:\s*true/.test(y))) {
     bad("needs-geoip", "profile requires a GeoIP download before first connection");
   }
-  if (!supplierPolicy && cn && !/-\s*GEOIP,CN,DIRECT/.test(y)) bad("cn-missing-geoip", "?cn=1 profile lost its GEOIP,CN rule");
+  if (!supplierPolicy) {
+    if (cn && !/-\s*GEOIP,CN,DIRECT/.test(y)) bad("cn-missing-geoip", "?cn=1 profile lost its GEOIP,CN rule");
+    // Default profiles must preserve the geo-free direct paths for China apps.
+    if (!/-\s*DOMAIN-SUFFIX,cn,DIRECT/.test(y)
+        || !/-\s*DOMAIN-SUFFIX,qq\.com,DIRECT/.test(y)
+        || !/-\s*DOMAIN-SUFFIX,alipay\.com,DIRECT/.test(y)
+        || !/-\s*DOMAIN-SUFFIX,wechat\.com,DIRECT/.test(y)
+        || !/nameserver-policy:[\s\S]*?['\"]\+\.cn['\"]:\s*\[223\.5\.5\.5, 119\.29\.29\.29\]/.test(y)) {
+      bad("cn-app-routing", "global profile must keep China app domains DIRECT and use China-reachable DNS for them");
+    }
+  }
 
   // 2. Resolvers must be reachable where the customer is. Chinese public
   //    resolvers are only fast inside China; elsewhere they are slow or
@@ -868,7 +896,7 @@ export function profileFingerprint() {
   const top = parseGroups(splitYamlSections(global).groups)[0] || { proxies: [] };
   _fp = {
     ok: res.ok && cnRes.ok,
-    mode: "geo-free global profile by default; ?cn=1 opts into CN resolvers + GEOIP rules",
+    mode: "geo-free global profile; China app domains DIRECT with domestic DNS; ?cn=1 adds GEOIP,CN routing",
     autoSpeedFirst: top.proxies[0] === "⚡ Auto Speed",
     // Which probe the app is being handed, and whether mihomo will show it.
     // /healthz is the one endpoint that is not an edge-cached profile response,
@@ -899,7 +927,7 @@ export function profileHeader() {
     // The guard covers the probe codes, so a profile that lost a url, gained
     // `lazy`, or picked the core's hidden default lands on the STALE side.
     return f.ok
-      ? "geo-free;global-dns;auto-speed;re-armed" + (f.probeAdvertised ? ";probe-advertised" : ";probe-hidden") + (f.topologyParity ? ";v6-parity" : "")
+      ? "geo-free;global-dns;cn-apps-direct;auto-speed;re-armed" + (f.probeAdvertised ? ";probe-advertised" : ";probe-hidden") + (f.topologyParity ? ";v6-parity" : "")
       : "STALE:" + f.problems.map((p) => p.code).join("+");
   } catch (e) {
     return "unknown";

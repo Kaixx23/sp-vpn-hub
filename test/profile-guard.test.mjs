@@ -73,10 +73,16 @@ const doc = yaml.load(y);
 sect("1. the served profile is safe outside China");
 ok(!/GEOIP/.test(y), "no GEOIP rules — a fresh import needs no geodata download");
 ok(!/geoip:\s*true/.test(y), "no dns.fallback-filter.geoip");
-ok(!/223\.5\.5\.5|119\.29\.29\.29/.test(y), "no China-only resolvers in the global profile");
+ok(!/^  nameserver:.*(?:223\.5\.5\.5|119\.29\.29\.29)/m.test(y), "global default resolver remains reachable outside China; domestic DNS is scoped to nameserver-policy");
 ok(/^  nameserver: \[1\.1\.1\.1, 8\.8\.8\.8, 9\.9\.9\.9\]$/m.test(y), "global resolvers that work from anywhere");
 ok(/^  proxy-server-nameserver: \[1\.1\.1\.1, 8\.8\.8\.8\]$/m.test(y),
   "proxy-server-nameserver set — without it node hostnames resolve via the wrong path");
+ok(doc.rules.includes("DOMAIN-SUFFIX,cn,DIRECT"), "the global profile sends .cn domains DIRECT without GeoIP");
+for (const suffix of ["qq.com", "wechat.com", "weixin.com", "tenpay.com", "alipay.com", "alipayobjects.com", "alicdn.com", "taobao.com"]) {
+  ok(doc.rules.includes(`DOMAIN-SUFFIX,${suffix},DIRECT`), `${suffix} app traffic is DIRECT in the default profile`);
+}
+ok(doc.dns["nameserver-policy"]["+.cn"].includes("223.5.5.5"), ".cn queries use China-reachable DNS instead of the blocked global resolver path");
+ok(doc.dns["nameserver-policy"]["+.qq.com"].includes("119.29.29.29"), "WeChat/QQ DNS uses DNSPod too");
 ok(/^  store-selected: false$/m.test(y), "store-selected:false — Auto Speed re-armed on every update");
 // These five lines are the whole "does the converted file behave like the panel's
 // own" question at the top level, and every one of them is now the panel's value.
@@ -183,7 +189,7 @@ const fp = profileFingerprint();
 ok(fp.ok, "fingerprint: this build's profile policy is sound");
 ok(fp.needsGeoipDownload === false && fp.cnOnlyDns === false, "fingerprint reports the two incident properties");
 ok(fp.autoSpeedFirst && fp.storeSelectedOff && fp.proxyServerNameserver, "fingerprint reports the four positive properties");
-ok(profileHeader() === "geo-free;global-dns;auto-speed;re-armed;probe-advertised;v6-parity", `header string (${profileHeader()})`);
+ok(profileHeader() === "geo-free;global-dns;cn-apps-direct;auto-speed;re-armed;probe-advertised;v6-parity", `header string (${profileHeader()})`);
 ok(fp.latencyProbe === HEALTH_URL && fp.probeAdvertised === true,
   "/healthz states the probe, so 'is the fix live' needs no screenshot from a customer");
 ok(HEALTH_URL !== MIHOMO_DEFAULT_TEST_URL, "and the value it states is one the core will not hide");

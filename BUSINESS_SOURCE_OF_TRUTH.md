@@ -216,6 +216,23 @@ preserved, so do not "restore" the old number.
 
 At the time this file was added, the live pushed branch is based on `ca9d646`. Earlier local experimental commits for a public renewal page / WeCom / ServerChan were intentionally not part of the live pushed source. Do not reintroduce them unless the owner asks for those features again.
 
+## 2026-12-19 — Chinese-app routing in Clash Meta
+
+The geo-free default previously routed every non-private destination through the
+VPN, while `&cn=1` was required to bypass China traffic. This could send WeChat,
+Alipay, and other Chinese app requests through exits that the apps or their
+services reject. The current default retains geo-free startup but explicitly
+routes `.cn` and a curated set of major Chinese app/service domains DIRECT. A
+scoped `dns.nameserver-policy` resolves those domains with AliDNS/DNSPod without
+changing the globally reachable resolvers used to resolve VPN node hosts. The
+profile still has `dns.respect-rules: true` so DIRECT domains get real IPs with
+fake-IP mode enabled. The built-in suffix list is finite; `&cn=1` remains the
+fallback for broad IP-based domestic routing.
+
+Regression coverage lives in `test/profile-guard.test.mjs`, including serving the
+actual Clash profile, checking Alipay/WeChat/QQ rules and China DNS policies, and
+ensuring the global profile remains free of GeoIP requirements. Run `npm test`
+when changing `buildYaml` or its profile guard.
 ## 2026-12-14 — the panel-policy default was reverted (customer instability)
 
 PR #19 ("Match supplier DNS and routing for Clash profiles") merged into the
