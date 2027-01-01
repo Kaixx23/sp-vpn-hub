@@ -199,18 +199,20 @@ test("dashboard: add original, inherit shared account, Check without paying, the
 });
 
 // The revenue card is the one number on this page a reseller might act on, so
-// it is checked as RENDERED TEXT, not as a stats field: a sum of face prices
-// across currencies reads confidently wrong, and nothing else on the page would
-// reveal that it had been added up that way.
-test("dashboard: revenue card is monthly-normalised and never blends currencies", async (t) => {
+// it is checked as RENDERED TEXT, not as a stats field. This book is RMB-only:
+// the owner saw "3 currencies" because blank / "USD" (old form placeholder) /
+// "RMB" labels fragmented one RMB price book. Label variants must collapse
+// into the single RMB figure (monthly-normalised), never "N currencies".
+test("dashboard: revenue card is monthly-normalised in RMB, label variants collapse", async (t) => {
   store.setBackend(new store.MemoryBackend());
   await store.ensureInit();
   const realFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response("STATUS=↑:1GB,↓:1GB,TOT:512GB Expires:" + day(60));
   t.after(() => { globalThis.fetch = realFetch; });
 
-  await store.mint(SUPPLIER, "one", { customer: "Annual USD", plan: "512GB", price: 120, currency: "USD", billing_cycle: "annual" });
+  await store.mint(SUPPLIER, "one", { customer: "Annual", plan: "512GB", price: 120, currency: "USD", billing_cycle: "annual" });
   await store.mint(SUPPLIER, "two", { customer: "Monthly RMB", plan: "512GB", price: 10, currency: "RMB", billing_cycle: "monthly" });
+  await store.mint(SUPPLIER, "three", { customer: "Monthly CNY", plan: "512GB", price: 6, currency: "CNY", billing_cycle: "monthly" });
 
   const html = await (await worker.fetch(new Request(HOST + "/admin"), {}, {})).text();
   const errors = [];
@@ -231,10 +233,11 @@ test("dashboard: revenue card is monthly-normalised and never blends currencies"
   const rev = cardOf("Revenue / month");
   const text = rev.textContent.replace(/\s+/g, " ");
 
-  assert.equal(rev.querySelector(".stat-value").textContent, "2 currencies", text);
-  assert.match(rev.querySelector(".stat-caption").textContent, /USD 10/, "annual 120 shows as its monthly 10");
-  assert.match(rev.querySelector(".stat-caption").textContent, /RMB 10/, "the RMB row keeps its own currency");
-  assert.doesNotMatch(text, /130/, "120 + 10 must never appear as one total: " + text);
+  // 120/12mo + 10 + 6 = 26.00/mo, one RMB figure — not "3 currencies".
+  assert.equal(rev.querySelector(".stat-value").textContent, "26.00", "label variants sum into one monthly RMB figure: " + text);
+  assert.match(rev.querySelector(".stat-caption").textContent, /RMB/, "the single currency is named as RMB");
+  assert.doesNotMatch(text, /currencies/, "no phantom multi-currency split: " + text);
+  assert.doesNotMatch(text, /USD|CNY/, "no stray label variants on the card: " + text);
   assert.deepEqual(errors, [], "no client-side exceptions rendering revenue");
 });
 

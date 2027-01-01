@@ -534,10 +534,11 @@ byte-identical afterwards.
 
 ### Revenue / month — what the number means
 
-The **Revenue / month** card is a *monthly run-rate*, computed per currency:
+The **Revenue / month** card is a *monthly run-rate* in the book's one
+currency — RMB (`canonicalCurrency()` in `plans.js`):
 
 ```
-mrr = Σ (price ÷ months covered by that price)      separately for RMB, USD, …
+mrr = Σ (price ÷ months covered by that price)      in RMB
 ```
 
 Previously it was `Σ price` over active customers, labelled "/ month". That
@@ -548,8 +549,15 @@ than it is:
   month were added together. A customer you gave a 12-month discount counted as
   **12× the monthly revenue** of the customer paying you every month — so the
   more loyal your book looked, the more inflated the card was.
-* **Currencies were summed.** The catalogue prices in RMB; anything typed by hand
-  may be USD, VND, or nothing at all. `RMB 10 + USD 8 = 18` is not money.
+* **Currencies were summed — then fragmented.** The book is RMB-only (the
+  catalogue prices and costs are RMB), but rows carried whatever label was
+  typed by hand: `RMB`, `CNY`, `¥`, blank, even `USD` from the form's old
+  placeholder. Summing those as if they were different monies was wrong
+  twice over: first everything was added together at face value, then the
+  "fix" kept them apart and the card showed **"3 currencies"** for one RMB
+  price book. Now every label canonicalizes to RMB at each boundary (save,
+  API output, revenue, profit, reminders), so the variants are one figure.
+  An old row needs no migration — it reads as RMB the moment it is loaded.
 
 The period comes from `billing_cycle`, and failing that from the plan label —
 `200GB / 3mo`, `512GB 一年`, `包月`, `quarterly`, `30天` all parse
@@ -558,8 +566,8 @@ hidden:
 
 | You see | It means |
 |---|---|
-| `RMB 10 · monthly-normalised, before costs` | one currency, safe to read as a number |
-| `2 currencies` + `RMB 10 · USD 8 · not summed` | the book is mixed; fix it by setting a currency on every row, there is deliberately no total |
+| `RMB 10 · monthly-normalised, before costs` | the single RMB figure, safe to read as a number |
+| *(was: `3 currencies`)* | blank/`CNY`/`¥`/`USD`-labelled rows used to fragment into phantom buckets; all canonicalize to RMB now |
 | `1 row priced with no billing cycle (assumed monthly)` | that price was **not** monthly-checked; open the row and set the cycle |
 
 A row whose period is unknown is **assumed monthly** — that is what this catalogue
@@ -572,9 +580,10 @@ supplier expiry is inside 30 days or already overdue: what actually disappears i
 nobody chases anyone. Revoked and system-generated rows are excluded from all of
 it, as they are from customer counts.
 
-Profit is untouched by this, and for a reason worth knowing: `profitOf()` in
-`plans.js` returns `null` unless the row's currency **and** billing cycle match the
-catalogue, so it was never able to make the mistake the revenue card made.
+Profit follows the same canonicalization: `profitOf()` in `plans.js` returns
+`null` unless the row's (canonical) currency **and** billing cycle match the
+catalogue. Before canonicalization, a `CNY`- or `USD`-labelled RMB row silently
+contributed **no profit at all** — the strict label match voided real margin.
 
 ## Reminders
 
@@ -586,7 +595,7 @@ arrived two weeks late.
 
 ```
 ⏳ Bao Nguyen — expires in 5 days (2026-09-01).
-Plan: 200GB / 1 month · USD 8.00
+Plan: 200GB / 1 month · RMB 8.00
 Quota: 15.6 / 200 GB left
 Paid until: 2026-09-07
 ```
@@ -1002,7 +1011,7 @@ Then open `http://localhost:8787/admin` (dashboard) or `/tool` (the seller tool)
 Mint a link from the command line:
 
 ```bash
-curl -d "link=https://YOUR-SUPPLIER&customer=Ali&plan=200GB/3mo&price=15&currency=USD" \
+curl -d "link=https://YOUR-SUPPLIER&customer=Ali&plan=200GB/3mo&price=15&currency=RMB" \
      localhost:8787/admin/mint
 ```
 

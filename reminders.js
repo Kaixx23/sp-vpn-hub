@@ -23,6 +23,7 @@
 // ============================================================================
 
 import { checkCustomerRow } from "./renewal.js";
+import { canonicalCurrency } from "./plans.js";
 
 export const DEFAULT_THRESHOLDS = [30, 14, 7, 3, 1];
 
@@ -86,7 +87,9 @@ export function makeChannel(config = {}) {
   };
 }
 
-const money = (r) => (r.price == null ? "" : `${r.currency || ""} ${Number(r.price).toFixed(2)}`.trim());
+// RMB-only book: always name the canonical currency, whatever label the row
+// was saved with ("CNY", blank, the old "USD" placeholder…).
+const money = (r) => (r.price == null ? "" : `${canonicalCurrency(r.currency)} ${Number(r.price).toFixed(2)}`);
 
 /** Who is this about — prefer the real name, fall back to label, then token. */
 const who = (r) => r.customer || r.label || `${r.token.slice(0, 10)}…`;

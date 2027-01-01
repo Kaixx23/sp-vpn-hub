@@ -1,4 +1,4 @@
-import { profitOf, PANEL_PASSWORD_DEFAULT } from "./plans.js";
+import { profitOf, PANEL_PASSWORD_DEFAULT, canonicalCurrency } from "./plans.js";
 
 // ============================================================================
 // DASHBOARD — server-rendered shell + a vanilla-JS client.
@@ -87,8 +87,10 @@ export function cycleMonths(row) {
 const r2 = (n) => Math.round(n * 100) / 100;
 
 /**
- * Monthly-normalised revenue, kept apart by currency: one entry per currency in
- * the book. Never a blended sum across currencies.
+ * Monthly-normalised revenue, grouped by canonical currency. This book is
+ * RMB-only (plans.js), so canonicalCurrency collapses blank/"CNY"/"¥"/"USD"
+ * placeholder labels into the single RMB bucket — they were one price
+ * wearing several labels, which used to render as "3 currencies".
  */
 function revenueOf(active, day) {
   const byCurrency = {};
@@ -98,7 +100,7 @@ function revenueOf(active, day) {
     if (price <= 0) continue;
     let months = cycleMonths(r);
     if (months === null) { cycleBlind++; cycleBlindTotal += price; months = 1; }
-    const cur = r.currency || "(none)";
+    const cur = canonicalCurrency(r.currency);
     const b = byCurrency[cur] || (byCurrency[cur] = { currency: cur, mrr: 0, arr: 0, atRisk30: 0, customers: 0 });
     const monthly = price / months;
     b.mrr += monthly;
@@ -171,7 +173,7 @@ export function summariseAt(rows, now = new Date()) {
   // Supplier renewal is not a customer payment, especially on shared accounts.
   const unpaid = active.filter((r) => { const d = day(r.paid_until); return d === null || d < 0; });
 
-  // Monthly-normalised, per currency — see revenueOf(). The previous version of
+  // Monthly-normalised, in the book's single (RMB) currency — see revenueOf(). The previous version of
   // this line was `active.reduce((s, r) => s + price)`, which was neither
   // monthly (that is a face price, whatever the cycle) nor one currency.
   const revenue = revenueOf(active, day);
@@ -368,7 +370,7 @@ export function dashboardPage(host = "") {
         </div>
         <div class="two">
           <label>Price <input name="price" type="number" step="0.01" placeholder="15.00"></label>
-          <label>Currency <input name="currency" placeholder="USD"></label>
+          <label>Currency <input name="currency" value="RMB" placeholder="RMB"></label>
         </div>
         <label>Billing cycle <input name="billing_cycle" placeholder="monthly"></label>
         <p class="field-hint">Payment is recorded separately with this customer's Pay button after saving.</p>

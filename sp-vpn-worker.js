@@ -18,7 +18,7 @@ import {
 import { dashboardPage, summarise, isSystemGeneratedRow, cycleMonths } from "./dashboard.js";
 import { customerType, validCustomerType, supplierKey, supplierHost, supplierAccounts, resolveCustomerLink, validPaidUntil } from "./customer-accounts.js";
 import { sharedUsersReport, sharedUsersForToken, lookupCustomersByLink } from "./shared-users.js";
-import { PLAN_CATALOG, profitOf } from "./plans.js";
+import { PLAN_CATALOG, profitOf, canonicalCurrency } from "./plans.js";
 import { checkCustomerRow, usageKind, usageMessage } from "./renewal.js";
 import { runRemindersFromEnv } from "./reminders.js";
 import {
@@ -1281,7 +1281,10 @@ const redact = (r, accounts = supplierAccounts([r])) => ({
   supplier_account: accounts.get(supplierKey(r.supplier_url)) || null,
   plan: r.plan || null,
   price: r.price ?? null,
-  currency: r.currency || null,
+  // RMB-only book: canonicalize on the way out so legacy labels (blank,
+  // "CNY", "USD" placeholder) read as RMB in the dashboard/API immediately,
+  // with no database migration.
+  currency: canonicalCurrency(r.currency),
   billing_cycle: r.billing_cycle || null,
   paid_until: r.paid_until || null,
   notes: r.notes || null,
@@ -1575,7 +1578,7 @@ export default {
             supplier_account: type === "shared" ? source.sourceRow?.supplier_account || null : txt(data.supplier_account) || source.sourceRow?.supplier_account || null,
             plan: txt(data.plan),
             price: num(data.price),
-            currency: txt(data.currency),
+            currency: canonicalCurrency(data.currency),
             billing_cycle: txt(data.billing_cycle),
             notes: txt(data.notes),
             account_email: type === "shared" ? source.sourceRow?.account_email || null : txt(data.account_email),
@@ -1617,6 +1620,9 @@ export default {
           for (const k of ["customer", "customer_type", "plan", "currency", "billing_cycle", "notes", "label"]) {
             if (data[k] !== undefined) patchObj[k] = data[k] ? String(data[k]).trim().slice(0, 200) : null;
           }
+          // RMB-only book: whatever label was typed ("CNY", "USD", blank…),
+          // the stored currency is RMB. See canonicalCurrency in plans.js.
+          if ("currency" in patchObj) patchObj.currency = canonicalCurrency(data.currency);
           if (data.price !== undefined) patchObj.price = data.price === "" ? null : Number(data.price);
           if (data.revoked !== undefined) patchObj.revoked = data.revoked === "1";
           // Deliberate supplier-link repair. The field is blank on ordinary
