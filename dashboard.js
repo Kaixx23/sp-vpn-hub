@@ -284,6 +284,10 @@ export function dashboardPage(host = "") {
           <span class="btn-symbol" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none"><path d="M13.5 16.2v-1.1a3 3 0 0 0-3-3H5.8a3 3 0 0 0-3 3v1.1M8.2 9.1a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM13.1 3.3a3 3 0 0 1 0 5.8M14.2 12.2h.8a3 3 0 0 1 3 3v1" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg></span>
           <span class="btn-label">Find shared links</span>
         </button>
+        <button type="button" id="find-by-link" class="btn btn-secondary" title="Paste any link — original supplier or converted SP VPN — to see which customers it belongs to">
+          <span class="btn-symbol" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none"><circle cx="8.8" cy="8.8" r="5.3" stroke="currentColor" stroke-width="1.7"/><path d="m13 13 4 4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></span>
+          <span class="btn-label">Find by link</span>
+        </button>
         <div class="tracked-count"><strong id="activeCount">—</strong><span>accounts tracked</span></div>
       </div>
     </div>
@@ -415,6 +419,21 @@ export function dashboardPage(host = "") {
   </div>
 </div>
 
+<div id="lookup-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="lookup-title">
+  <div class="sheet shared-sheet">
+    <div class="sheet-heading">
+      <div><p class="eyebrow"><span class="eyebrow-line"></span> LINK LOOKUP</p><h2 id="lookup-title">Find customers by link</h2><p id="lookup-help" class="sheet-help">Paste any link — the supplier's original link or one of our converted SP VPN links — and see which customers it belongs to. Read-only: nothing is changed.</p></div>
+      <button type="button" id="lookup-close" class="icon-button" aria-label="Close dialog">×</button>
+    </div>
+    <label>Link
+      <textarea id="lookup-link" rows="3" placeholder="https://your-supplier/subscribe?token=…  or  https://sp-vpn.netlify.app/all/SP%20VPN?t=…"></textarea>
+    </label>
+    <p class="field-hint">Original and converted links both work, on any of our domains. For a shared supplier account everyone on that account is listed, and the owner of the exact link pasted is marked.</p>
+    <div id="lookup-result" aria-live="polite"></div>
+    <div class="macts"><button type="button" id="lookup-cancel" class="btn btn-secondary">Close</button><button type="button" id="lookup-btn" class="btn btn-primary">Find customers</button></div>
+  </div>
+</div>
+
 <div id="toast" class="toast" hidden role="status"></div>
 <script>${scriptEsc(CLIENT)}</script>
 </body></html>`;
@@ -511,6 +530,10 @@ html,body{max-width:100%;overflow-x:clip}
 .shared-warning .pill{flex:none}
 .shared-retry{margin-top:10px}
 @media(max-width:760px){.panel-heading-side{gap:10px}.shared-sheet{padding:22px 16px}.shared-member{gap:7px}.shared-member .meta{min-width:100%;flex-basis:100%}}
+.lookup-summary{padding:2px 2px 12px;font-size:12px;line-height:1.6;color:var(--muted-strong)}
+.lookup-summary b{color:var(--text)}
+.lookup-account{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.lookup-caveat{margin-top:12px;color:var(--muted);font-size:10px;line-height:1.6}
 [hidden]{display:none!important}
 `;
 
@@ -1303,6 +1326,114 @@ $("#shared-body").addEventListener("click", (e) => {
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("#shared-modal").hidden) closeShared();
+});
+
+// ---- Find by link: paste any link, see which customers it belongs to -------
+let lookupSeq = 0, lookupOpener = null;
+
+function lookupKindText(j) {
+  if (j.kind === "converted") return j.matched_customer
+    ? "This is a converted SP VPN link belonging to <b>" + esc(j.matched_customer) + "</b>."
+    : "This is a converted SP VPN link, but no saved customer here matches it.";
+  if (j.kind === "quota-check") return j.count
+    ? "This is an anonymous quota-check link, not a customer link — the supplier link behind it belongs to:"
+    : "This is an anonymous quota-check link, not a customer link.";
+  if (j.kind === "seller-tool") return j.count
+    ? "This is a seller-tool generated link, not a customer link — the supplier link behind it belongs to:"
+    : "This is a seller-tool generated link, not a customer link.";
+  if (j.kind === "legacy") return "This is an old-style converted link (the supplier link is encoded in it).";
+  if (j.kind === "direct") return "This is a direct node link.";
+  if (j.kind === "original") return "This is an original supplier link.";
+  return "Link looked up.";
+}
+
+function lookupMember(m) {
+  const paid = m.paid_state === "paid";
+  return '<li class="shared-member' + (m.exact ? " shared-selected" : "") + '">' +
+    '<div class="who">' + esc(m.name) +
+      (m.exact ? ' <span class="pill green">This exact link</span>' : "") +
+      (m.revoked ? ' <span class="pill gray">revoked</span>' : "") +
+      '<div class="sub">' + esc(m.customer_type === "shared" ? "Shared link customer" : "Individual customer") + "</div></div>" +
+    '<div class="meta"><b>' + esc(m.plan || "No plan set") + "</b>" +
+      '<div class="sub">Payment: <span class="pill ' + (paid ? 'green">Paid' : 'red">Unpaid') + "</span> " +
+      esc(m.paid_until ? "until " + m.paid_until : "no payment recorded") + "</div>" +
+      '<div class="sub">Supplier expiry (last checked): ' + esc(m.supplier_expires || "Not checked") + "</div></div></li>";
+}
+
+function renderLookup(j) {
+  let html = '<div class="lookup-summary">' + lookupKindText(j) + "</div>";
+  if (j.account && j.customers.length) {
+    html += '<div class="lookup-account"><div><div class="account-name">' + esc(j.account.name) + "</div>" +
+      '<div class="sub">' + esc(j.account.host) + (j.account.email && j.account.email !== j.account.name ? " · " + esc(j.account.email) : "") + "</div></div>" +
+      '<span class="shared-count">' + j.active_count + " active" + (j.revoked_count ? " · " + j.revoked_count + " revoked" : "") + "</span></div>";
+  }
+  if (j.customers.length) {
+    html += '<div class="shared-group"><ul class="shared-members">' + j.customers.map(lookupMember).join("") + "</ul></div>";
+    if (j.detail) html += '<div class="shared-warning"><span class="pill amber">Needs review</span><div>' + esc(j.detail) + "</div></div>";
+  } else {
+    html += '<div class="shared-warning"><span class="pill amber">No match</span><div>' + esc(j.detail || "No customer in the book uses this link.") + "</div></div>";
+  }
+  if (j.note) html += '<p class="lookup-caveat">' + esc(j.note) + "</p>";
+  $("#lookup-result").innerHTML = html;
+}
+
+async function runLookup() {
+  const button = $("#lookup-btn");
+  const box = $("#lookup-result");
+  const link = $("#lookup-link").value.trim();
+  if (!link) {
+    box.innerHTML = '<div class="result err">Paste a link first — an original supplier link or a converted SP VPN link.</div>';
+    $("#lookup-link").focus();
+    return;
+  }
+  const mySeq = ++lookupSeq;
+  const oldLabel = button.textContent;
+  button.disabled = true; button.textContent = "Finding…";
+  box.innerHTML = '<div class="loading"><span class="loader"></span> Matching against saved customers…</div>';
+  try {
+    const response = await fetch("/admin/link-lookup", {
+      method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ link }).toString(),
+    });
+    const j = await response.json().catch(() => ({}));
+    if (mySeq !== lookupSeq || $("#lookup-modal").hidden) return; // closed or superseded
+    if (!response.ok) throw new Error(j.error || ("HTTP " + response.status));
+    renderLookup(j);
+  } catch (err) {
+    if (mySeq === lookupSeq && !$("#lookup-modal").hidden) {
+      box.innerHTML = '<div class="result err">' + esc(err.message) + "</div>";
+    }
+  } finally {
+    if (mySeq === lookupSeq) { button.disabled = false; button.textContent = oldLabel; }
+  }
+}
+
+function openLookup(button) {
+  lookupOpener = button;
+  $("#lookup-result").innerHTML = "";
+  $("#lookup-modal").hidden = false;
+  $("#lookup-link").focus();
+}
+
+function closeLookup() {
+  lookupSeq++; // any reply still in flight is now stale and must not render
+  $("#lookup-modal").hidden = true;
+  if (lookupOpener && typeof lookupOpener.focus === "function") {
+    try { lookupOpener.focus(); } catch (e) {}
+  }
+  lookupOpener = null;
+}
+
+$("#find-by-link").addEventListener("click", (e) => openLookup(e.currentTarget));
+$("#lookup-btn").addEventListener("click", runLookup);
+$("#lookup-close").addEventListener("click", closeLookup);
+$("#lookup-cancel").addEventListener("click", closeLookup);
+$("#lookup-modal").addEventListener("click", (e) => { if (e.target === $("#lookup-modal")) closeLookup(); });
+$("#lookup-link").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); runLookup(); }
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("#lookup-modal").hidden) closeLookup();
 });
 
 

@@ -443,6 +443,32 @@ be identified. Separating access for a shared subscription is a separate, later
 task — different private Hub links do not make renewals independent while they
 point at the same supplier subscription.
 
+### Find by link ("I have a link — whose is it?")
+
+**Find by link** (next to *Find shared links* above the customer table) answers
+the reverse question: paste **any** link and it lists the saved customers
+behind it. Both forms work:
+
+- the **original supplier link** (`https://panel.example/subscribe?token=…`) —
+  matched on the complete subscription URL (parameter order is ignored, the
+  fragment is dropped), so everyone sharing that supplier account is listed;
+- a **converted SP VPN link** in any shape we mint or minted — `/all/…?t=`,
+  `/sr/…?t=`, `/q/<token>`, `/sub/<token>`, `/share/<token>` (format suffixes
+  and extra `&fmt=`/`&cn=1` parameters included), legacy base64 tokens, and
+  the same links on our other domains, since the token identifies the row.
+  The exact owner of the pasted link is highlighted ("This exact link") and
+  every other customer on the same supplier subscription is listed with them.
+
+An anonymous quota-check/seller-tool personal link resolves through to the
+customers behind the supplier link it wraps. Unknown links answer honestly
+("No customer in the book uses this link" / "no customer link with that token
+is registered here") instead of guessing. The tool is read-only (no supplier
+fetch, no writes), and neither the pasted link nor the resolved supplier URL
+is ever echoed in the response — the same safe projections as the shared-links
+scan. Backed by `POST /admin/link-lookup` (`link-lookup` logic in
+`shared-users.js`, the same resolver the shared scan uses), pinned by
+`test/link-lookup.test.mjs` and the dashboard UI test.
+
 ### Check is not Pay
 
 - **Check** on a customer reads the supplier's current expiry and quota only.
@@ -624,6 +650,7 @@ Everything from `sp-global` works unchanged, plus:
 | `/admin/shared-link` | POST | `link=` → find the original customer's supplier account without returning its secret URL/password |
 | `/admin/shared-users` | GET | Read-only groups of customers sharing one supplier subscription (groups with ≥2 active records); `Cache-Control: no-store` |
 | `/admin/shared-users?token=<customer-token>` | GET | One customer's group, including unique/revoked records and `Needs review` warnings. 404 unknown/non-customer token, 400 empty token, 405 + `Allow: GET` for other methods |
+| `/admin/link-lookup` | POST | `link=` (original supplier link, any converted shape, legacy token or bare token) → the saved customers behind it, with the exact owner marked. Read-only; the pasted/resolved supplier URL is never echoed. See *Find by link* |
 | `/admin/reminders` | GET | Reminder history (kind, date, message text) |
 | `/admin/reminders` | POST | Run a reminder pass now |
 | `/admin/reminders/run` | GET | Same, as a GET — for platform crons |
@@ -1005,6 +1032,7 @@ which is its own small argument for reading them from the run, not the README.)
 - `test/customer-accounts.test.mjs` — shared account/credential inheritance, payment isolation across checks and reminders, additive migrations and concurrent SQL updates.
 - `test/dashboard-ui.test.mjs` — real client/worker interaction: original + shared customer creation, Pay/cancel/retry/Mark unpaid, safe account display and filtering.
 - `test/shared-users.test.mjs` — the read-only shared-link finder: complete-URL matching (including rows mislabeled Individual), same-host/different-token separation, nested/copied/legacy Hub-link resolution, revoked/rotated/generated record handling, missing/cyclic/too-deep chains, leak and no-write/no-network guarantees, HTTP status semantics, and the real dashboard dialog (filter independence, escaping, hidden-on-load, retry, stale replies, Escape and focus restore).
+- `test/link-lookup.test.mjs` — *Find by link*: original supplier links (including reordered query parameters), every converted-link shape `/all` `/sr` `/q` `/sub` `/share` on any domain, legacy base64 tokens, bare tokens, quota-page chains, unknown/garbage input, and the no-echo/no-write/no-fetch guarantees.
 - `test/renewal.test.mjs` — **223 checks**: per-customer Renew / Check (changed
   vs unchanged expiry), usage increase / unchanged / reset, no delta on the
   first check, failed checks overwriting nothing, the global refresh still

@@ -17,7 +17,7 @@ import {
 } from "./token-store.js";
 import { dashboardPage, summarise, isSystemGeneratedRow, cycleMonths } from "./dashboard.js";
 import { customerType, validCustomerType, supplierKey, supplierHost, supplierAccounts, resolveCustomerLink, validPaidUntil } from "./customer-accounts.js";
-import { sharedUsersReport, sharedUsersForToken } from "./shared-users.js";
+import { sharedUsersReport, sharedUsersForToken, lookupCustomersByLink } from "./shared-users.js";
 import { PLAN_CATALOG, profitOf } from "./plans.js";
 import { checkCustomerRow, usageKind, usageMessage } from "./renewal.js";
 import { runRemindersFromEnv } from "./reminders.js";
@@ -1529,6 +1529,18 @@ export default {
             return json({ account: source.account });
           } catch (e) {
             return json({ error: e.status ? e.message : "Could not look up the supplier account." }, e.status || 500);
+          }
+        }
+        if (path === "/admin/link-lookup") {
+          // "I have a link — whose is it?" Accepts the supplier's original
+          // link or any converted link and answers with the saved customer
+          // records behind it. Read-only, and the pasted link / resolved
+          // supplier URL are never echoed back.
+          try {
+            const result = lookupCustomersByLink(await storeList(), host, data.link);
+            return json(result, 200, { "Cache-Control": "no-store" });
+          } catch (e) {
+            return json({ error: e.status ? e.message : "Could not look up that link." }, e.status || 500);
           }
         }
         if (path === "/admin/shared-users") {

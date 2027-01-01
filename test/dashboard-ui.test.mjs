@@ -311,3 +311,79 @@ test("dashboard: Check repairs a quota-page link; Edit can paste the supplier's 
   await waitFor(() => rowFor(broken).querySelector(".renewal-cell").textContent.includes("35d left"), "repaired row checks cleanly");
   assert.deepEqual(errors, [], "no client-side exceptions during repair");
 });
+
+// Find by link: paste the supplier's original link OR a converted SP VPN
+// link and the dashboard names the customers behind it.
+test("dashboard: Find by link matches original and converted links to their customers", async (t) => {
+  store.setBackend(new store.MemoryBackend());
+  await store.ensureInit();
+  const OTHER = "https://supplier.example/api/subscribe?token=OTHER-ACCOUNT-SECRET";
+  const aishaTok = await store.mint(SUPPLIER, "Aisha", {
+    customer: "Aisha", supplier_account: "Account 01", plan: "512GB",
+    paid_until: day(30), supplier_expires: day(35),
+  });
+  const bellaTok = await store.mint(SUPPLIER, "Bella", {
+    customer: "Bella", customer_type: "shared", supplier_account: "Account 01", plan: "512GB",
+  });
+  await store.mint(OTHER, "Chloe", { customer: "Chloe", supplier_account: "Account 02" });
+
+  const html = await (await worker.fetch(new Request(HOST + "/admin"), {}, {})).text();
+  const errors = [];
+  const console = new VirtualConsole();
+  console.on("jsdomError", (e) => errors.push(e));
+  const dom = new JSDOM(html, {
+    url: HOST + "/admin", runScripts: "dangerously", virtualConsole: console,
+    beforeParse(window) {
+      window.fetch = async (path, init = {}) => worker.fetch(new Request(new URL(path, HOST), init), {}, {});
+    },
+  });
+  t.after(() => dom.window.close());
+  const { window } = dom, doc = window.document;
+  const $ = (s) => doc.querySelector(s);
+  const click = (s) => { assert.ok($(s), s); $(s).click(); };
+  await waitFor(() => $("#meta").textContent.includes("customers"), "rows rendered");
+
+  assert.equal($("#lookup-modal").hidden, true, "lookup dialog starts hidden");
+  click("#find-by-link");
+  assert.equal($("#lookup-modal").hidden, false, "Find by link opens the dialog");
+  const result = () => $("#lookup-result").textContent;
+
+  // 1. The ORIGINAL supplier link names everyone sharing that subscription.
+  $("#lookup-link").value = SUPPLIER;
+  click("#lookup-btn");
+  await waitFor(() => result().includes("Bella"), "original link lookup renders");
+  assert.match(result(), /original supplier link/);
+  assert.match(result(), /Aisha/);
+  assert.match(result(), /Bella/);
+  assert.doesNotMatch(result(), /Chloe/, "a different supplier account must not be listed");
+  assert.doesNotMatch(result(), /PRIVATE-ACCOUNT/, "the supplier secret in the pasted link is never echoed back");
+
+  // 2. A CONVERTED link names its exact owner, marked as such.
+  $("#lookup-link").value = HOST + "/all/SP%20VPN?t=" + bellaTok;
+  click("#lookup-btn");
+  await waitFor(() => result().includes("This exact link"), "converted link lookup renders");
+  assert.match(result(), /belonging to/);
+  assert.match(result(), /Bella/);
+  assert.match(result(), /Aisha/, "the rest of the shared account is listed too");
+  assert.doesNotMatch(result(), /Chloe/);
+  assert.ok($("#lookup-result").querySelector(".shared-selected"), "the exact owner is highlighted");
+
+  // 3. An unknown link says so plainly, with no names.
+  $("#lookup-link").value = "https://supplier.example/api/subscribe?token=UNKNOWN-SECRET";
+  click("#lookup-btn");
+  await waitFor(() => result().includes("No customer in the book"), "unknown link renders");
+  assert.doesNotMatch(result(), /Aisha/);
+  assert.doesNotMatch(result(), /UNKNOWN-SECRET/, "unknown supplier secret is not echoed either");
+
+  // 4. Empty paste is handled in the dialog, without a request.
+  $("#lookup-link").value = "   ";
+  click("#lookup-btn");
+  await waitFor(() => result().includes("Paste a link first"), "empty lookup is explained");
+  void aishaTok;
+
+  // Escape closes and focus goes back to the button that opened it.
+  doc.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  assert.equal($("#lookup-modal").hidden, true, "Escape closes the lookup dialog");
+  assert.equal(doc.activeElement, $("#find-by-link"), "focus returns to Find by link");
+  assert.deepEqual(errors, [], "no client-side exceptions during link lookup");
+});
