@@ -46,6 +46,9 @@ running build — so the dashboard itself reports when it is serving an older bu
 This branch includes the working business system:
 
 - One-link VPN subscription converter
+- Supplier DNS and routing from the verified panel — **opt-in only** via
+  `&policy=supplier` (2026-12-14: it was briefly the default and destabilised
+  Karing/Clash customers; the default is the geo-free global profile again)
 - Opaque token system so customers cannot decode supplier URLs
 - Customer/admin dashboard
 - Profit / month and per-customer profit tracking
@@ -212,3 +215,37 @@ preserved, so do not "restore" the old number.
 ## Do not reintroduce removed experimental local work
 
 At the time this file was added, the live pushed branch is based on `ca9d646`. Earlier local experimental commits for a public renewal page / WeCom / ServerChan were intentionally not part of the live pushed source. Do not reintroduce them unless the owner asks for those features again.
+
+## 2026-12-19 — Chinese-app routing in Clash Meta
+
+The geo-free default previously routed every non-private destination through the
+VPN, while `&cn=1` was required to bypass China traffic. This could send WeChat,
+Alipay, and other Chinese app requests through exits that the apps or their
+services reject. The current default retains geo-free startup but explicitly
+routes `.cn` and a curated set of major Chinese app/service domains DIRECT. A
+scoped `dns.nameserver-policy` resolves those domains with AliDNS/DNSPod without
+changing the globally reachable resolvers used to resolve VPN node hosts. The
+profile still has `dns.respect-rules: true` so DIRECT domains get real IPs with
+fake-IP mode enabled. The built-in suffix list is finite; `&cn=1` remains the
+fallback for broad IP-based domestic routing.
+
+Regression coverage lives in `test/profile-guard.test.mjs`, including serving the
+actual Clash profile, checking Alipay/WeChat/QQ rules and China DNS policies, and
+ensuring the global profile remains free of GeoIP requirements. Run `npm test`
+when changing `buildYaml` or its profile guard.
+## 2026-12-14 — the panel-policy default was reverted (customer instability)
+
+PR #19 ("Match supplier DNS and routing for Clash profiles") merged into the
+deploy branch on 2026-11-10 and made the verified panel's China-oriented DNS and
+GeoIP/GeoSite routing the **default** for every Clash/Karing YAML customer,
+bypassing the profile guard (`checkProfile` skipped its geodata and resolver
+checks for supplier profiles, so `/healthz` stayed green throughout). Customers
+reported unstable and non-working VPN links — the same "import timeout / every
+node times out" failure the guard exists for, plus flip-flopping profiles whenever
+the per-request policy fetch failed. The fix makes the panel policy **opt-in**
+(`&policy=supplier`), restores the geo-free global profile as the default, keeps
+`&policy=global` as a no-op opt-out for links already distributed, and re-enables
+the `no-proxy-nameserver` guard for every profile shape. Lesson: `/healthz`
+fingerprinting the *converter fixture* cannot see a per-request dynamic policy —
+trust `X-SPVPN-DNS-Routing` / `/diag` on a real customer response instead. See
+README → *Supplier DNS and routing for the verified panel — opt-in only*.
