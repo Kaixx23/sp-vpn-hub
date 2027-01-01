@@ -168,7 +168,9 @@ test("dashboard: add original, inherit shared account, Check without paying, the
   input($("#q"), "");
 
   click(`[data-a="edit"][data-t="${first.token}"]`);
-  assert.equal(f.link.disabled, true, "editing cannot accidentally overwrite the supplier link");
+  assert.equal(f.link.disabled, false, "Edit allows repairing a bad supplier link");
+  assert.equal(f.link.required, false, "blank link on Edit means keep the current supplier link");
+  assert.equal(f.link.value, "", "the private supplier URL is never sent to the browser");
   assert.equal(f.supplier_account.readOnly, false);
   input(f.supplier_account, "New <img src=x onerror=alert(1)> account");
   click("#save");
@@ -234,4 +236,78 @@ test("dashboard: revenue card is monthly-normalised and never blends currencies"
   assert.match(rev.querySelector(".stat-caption").textContent, /RMB 10/, "the RMB row keeps its own currency");
   assert.doesNotMatch(text, /130/, "120 + 10 must never appear as one total: " + text);
   assert.deepEqual(errors, [], "no client-side exceptions rendering revenue");
+});
+
+// A customer whose saved supplier link is a "YOUR personal link" copied from
+// the public quota-check page used to get "saved supplier link is our own
+// customer link (it belongs to quota-page)". Check now repairs that row from
+// the anonymous quota-page record, and Edit can repair a genuinely broken one.
+test("dashboard: Check repairs a quota-page link; Edit can paste the supplier's link", async (t) => {
+  store.setBackend(new store.MemoryBackend());
+  await store.ensureInit();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response([
+    `STATUS=↑:2GB,↓:3GB,TOT:512GB Expires:${day(35)}`,
+    "vless://11111111-1111-4111-8111-111111111111@hk.example.com:443?security=reality&sni=a.com&pbk=X%3D&type=tcp#HongKong",
+  ].join("\n"));
+  t.after(() => { globalThis.fetch = realFetch; });
+
+  const qtok = await store.mint(SUPPLIER, "quota-page");
+  const bhuv = await store.mint(HOST + "/all/SP%20VPN?t=" + qtok, "Bhuvaneswari", {
+    customer: "Bhuvaneswari",
+  });
+  const emptyQ = await store.mint("", "quota-page");
+  const broken = await store.mint(HOST + "/all/SP%20VPN?t=" + emptyQ, "Unfixable", {
+    customer: "Unfixable",
+    supplier_expires: day(-3),
+  });
+
+  const html = await (await worker.fetch(new Request(HOST + "/admin"), {}, {})).text();
+  const errors = [];
+  const console = new VirtualConsole();
+  console.on("jsdomError", (e) => errors.push(e));
+  const dom = new JSDOM(html, {
+    url: HOST + "/admin", runScripts: "dangerously", virtualConsole: console,
+    beforeParse(window) {
+      window.fetch = async (path, init = {}) => worker.fetch(new Request(new URL(path, HOST), init), {}, {});
+    },
+  });
+  t.after(() => dom.window.close());
+  const { window } = dom, doc = window.document;
+  const $ = (s) => doc.querySelector(s);
+  const click = (s) => { assert.ok($(s), s); $(s).click(); };
+  const input = (field, value) => { field.value = value; field.dispatchEvent(new window.Event("input", { bubbles: true })); };
+  const rowFor = (token) => $(`[data-a="check"][data-t="${token}"]`)?.closest("tr");
+  await waitFor(() => rowFor(bhuv), "rows rendered");
+
+  click(`[data-a="check"][data-t="${bhuv}"]`);
+  await waitFor(() => rowFor(bhuv).querySelector(".renewal-cell").textContent.includes("35d left"), "auto-repaired check");
+  assert.match($("#toast").textContent, /Quota-check link replaced/, "the toast says the link was repaired");
+  assert.equal((await store.backend().get(bhuv)).supplier_url, SUPPLIER);
+
+  click(`[data-a="check"][data-t="${broken}"]`);
+  await waitFor(() => $("#toast").textContent.includes("anonymous quota-check"), "accurate error for an unresolvable quota link");
+  assert.doesNotMatch($("#toast").textContent, /belongs to quota-page/, "quota-page is no longer named as a customer");
+
+  // The error's instruction is now actually actionable in Edit.
+  click(`[data-a="edit"][data-t="${broken}"]`);
+  const f = $("#form").elements;
+  assert.equal(f.link.disabled, false);
+  assert.equal(f.link.required, false);
+  assert.equal(f.link.value, "", "Edit never exposes the current supplier URL");
+  input(f.link, HOST + "/all/SP%20VPN?t=" + qtok);
+  click("#save");
+  await waitFor(() => $("#result").textContent.includes("one of our own"), "our own link is rejected in Edit");
+  assert.equal((await store.backend().get(broken)).supplier_url, HOST + "/all/SP%20VPN?t=" + emptyQ);
+
+  input(f.link, SUPPLIER);
+  click("#save");
+  await waitFor(() => $("#result").textContent.includes("Saved"), "supplier link saved");
+  assert.equal((await store.backend().get(broken)).supplier_url, SUPPLIER);
+  assert.equal((await store.backend().get(broken)).supplier_expires, null, "stale expiry from the old link is cleared");
+  click("#cancel");
+
+  click(`[data-a="check"][data-t="${broken}"]`);
+  await waitFor(() => rowFor(broken).querySelector(".renewal-cell").textContent.includes("35d left"), "repaired row checks cleanly");
+  assert.deepEqual(errors, [], "no client-side exceptions during repair");
 });

@@ -127,16 +127,41 @@ function ourLinkToken(u) {
   return /^[0-9a-f]{48}$/.test(t) ? t : null;
 }
 
+// Anonymous quota-check and seller-tool records are operational scratch rows:
+// their `supplier_url` is an upstream link somebody pasted once. They are NOT
+// customers, so pointing a customer's saved link at one of them is a solvable
+// one-hop chain rather than a customer-to-customer loop-back.
+const isGeneratedRow = (r) => !!(r && !r.customer &&
+  (r.system_generated || r.label === "quota-page" || r.label === "seller-tool"));
+
+// Conservative guard for a candidate upstream URL: never follow a link that
+// could come back to this converter (including a legacy base64 hub link).
+function isOurHubLink(rawUrl, tokens, selfHost) {
+  let u;
+  try { u = new URL(String(rawUrl)); } catch (e) { return true; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return true;
+  if (!OUR_ROUTES.test(u.pathname)) return false;
+  const t = ourLinkToken(u);
+  if (t && tokens && tokens.has(t)) return true;
+  const sameHost = (selfHost && u.host === selfHost) || /\.netlify\.app$/i.test(u.host);
+  if (!sameHost) return false;
+  // Opaque (48-hex) or legacy base64 tokens on our own host are ours; a short
+  // path like /sub/account-one?token=… can still be a real panel on that host.
+  const seg = u.pathname.split("/").filter(Boolean);
+  const maybe = seg[0] === "sub" ? seg[1] : u.searchParams.get("t");
+  return !!maybe && String(maybe).length >= 32;
+}
+
 /**
  * Re-check ONE row against its supplier and persist the result.
  *
  * @param row   the full store row (must carry token + supplier_url)
- * @param deps  { fetchSubscription, quotaSummary, updateRow, now? }
+ * @param deps  { fetchSubscription, quotaSummary, updateRow, knownTokens?, selfHost?, now? }
  * @returns on success
  *   { ok: true, row, previous, expiryChanged, usageDeltaGb, usageKind,
- *     message, usageMessage }
+ *     message, usageMessage, resolved_supplier }
  * on failure (nothing was written)
- *   { ok: false, code, error }
+ *   { ok: false, code, error, throttled?, self_referential?, points_at? }
  */
 
 // A supplier renewal is never evidence of an individual customer's payment.
@@ -158,7 +183,7 @@ export async function checkCustomerRow(row, deps) {
     };
   }
 
-  const supplierUrl = String(row.supplier_url || "");
+  let supplierUrl = String(row.supplier_url || "");
   if (!supplierUrl) {
     return { ok: false, code: 422, error: "no supplier subscription is saved for this customer" };
   }
@@ -186,8 +211,8 @@ export async function checkCustomerRow(row, deps) {
   // re-entered this same worker. Two independent proofs, either one is enough:
   //   · the URL is on the host serving this request (or any netlify.app host) and
   //     is shaped like one of our links;
-  //   · the token in it belongs to a row of the book — then it IS a customer's own
-  //     link, whatever domain the owner pasted it from (they run at least three:
+  //   · the token in it belongs to a row of the book — then it IS one of our links,
+  //     whatever domain the owner pasted it from (they run at least three:
   //     sp-vpn, sp-connect, and the branded one, and the branded one also proxies
   //     the panel, so host alone proves nothing there).
   // Real panels live under exactly these path names too — `https://panel.example/
@@ -195,6 +220,7 @@ export async function checkCustomerRow(row, deps) {
   // only the path silenced the whole reminder pass (test/customer-accounts.test.mjs
   // caught it). No proof matched means we fetch it like any other subscription.
   const tokens = deps.knownTokens instanceof Map ? deps.knownTokens : null;
+  let resolvedFrom = null;
   try {
     const u = new URL(supplierUrl);
     const t = ourLinkToken(u);
@@ -202,16 +228,35 @@ export async function checkCustomerRow(row, deps) {
       const owner = tokens ? tokens.get(t) : undefined;
       const sameHost = (selfHost && u.host === selfHost) || /\.netlify\.app$/i.test(u.host);
       if (owner !== undefined || sameHost) {
-        return {
-          ok: false,
-          code: 422,
-          self_referential: true,
-          points_at: owner && owner.customer ? owner.customer : null,
-          error: "the saved supplier link is one of our own customer links (" + u.pathname +
-            (owner && owner.customer ? ", it belongs to " + owner.customer : "") +
-            ") — it points back at this converter, so there is nothing upstream to read. " +
-            "Edit this customer and paste the link the SUPPLIER gave you.",
-        };
+        // A quota-page / seller-tool personal link is not another customer's
+        // subscription: the anonymous row behind it holds the actual supplier
+        // URL the customer pasted into the quota checker or seller tool. Follow
+        // that single hop, check the real supplier, and save the corrected link
+        // on this row so every later Check, Refresh and reminder uses it.
+        const upstream = isGeneratedRow(owner) && !owner.revoked && owner.token !== row.token
+          ? String(owner.supplier_url || "").trim() : "";
+        if (upstream && /^https?:\/\//i.test(upstream) && !isOurHubLink(upstream, tokens, selfHost)) {
+          resolvedFrom = owner;
+          supplierUrl = upstream;
+        } else {
+          const generated = isGeneratedRow(owner);
+          return {
+            ok: false,
+            code: 422,
+            self_referential: true,
+            points_at: owner && owner.customer ? owner.customer : null,
+            generated,
+            error: generated
+              ? "the saved supplier link is one of our own anonymous " +
+                (owner.label === "seller-tool" ? "seller-tool" : "quota-check") +
+                " links (" + u.pathname + "), not the supplier's subscription — " +
+                "there is nothing upstream to read. Edit this row and paste the SUPPLIER's link."
+              : "the saved supplier link is one of our own customer links (" + u.pathname +
+                (owner && owner.customer ? ", it belongs to " + owner.customer : "") +
+                ") — it points back at this converter, so there is nothing upstream to read. " +
+                "Edit this customer and paste the link the SUPPLIER gave you.",
+          };
+        }
       }
     }
   } catch (e) { /* not an absolute URL — the direct-link branch above already handled that */ }
@@ -253,6 +298,9 @@ export async function checkCustomerRow(row, deps) {
   const checkedAt = now().toISOString();
 
   const patch = {
+    // Self-healing: a customer row that held one of our anonymous quota-page
+    // personal links now stores the upstream supplier link it resolved to.
+    ...(resolvedFrom ? { supplier_url: supplierUrl } : {}),
     supplier_expires: summary.exp || null,
     total_gb: summary.tot,
     used_gb: used,
@@ -295,5 +343,6 @@ export async function checkCustomerRow(row, deps) {
     usageKind: usageKind(delta),
     message: renewalMessage(expiryChanged, patch.supplier_expires),
     usageMessage: usageMessage(delta),
+    resolved_supplier: !!resolvedFrom,
   };
 }

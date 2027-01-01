@@ -349,6 +349,7 @@ export function dashboardPage(host = "") {
       <label><span id="link-label">Original supplier link</span> <span class="req">*</span>
         <textarea name="link" rows="2" required placeholder="https://your-supplier/api/v1/client/subscribe?token=…"></textarea>
       </label>
+      <p id="link-help" class="field-hint">Paste the link the SUPPLIER gave you — never one of our own customer or quota-check links.</p>
       <div id="shared-account" class="account-info" aria-live="polite" hidden></div>
       <label>Supplier account
         <input name="supplier_account" placeholder="Account name or email — not a password">
@@ -776,7 +777,7 @@ $("#refresh").addEventListener("click", async (e) => {
   // could report was "Refresh failed" — indistinguishable from the supplier
   // being down, when in fact the supplier was answering fine.
   let after = 0, checked = 0, updated = 0, failed = 0, total = 0, why = null, pages = 0, cut = false;
-  let throttlePages = 0, selfRef = 0, backedOff = false;
+  let throttlePages = 0, selfRef = 0, repaired = 0, backedOff = false;
   const hostNotes = [];
   for (;;) {
     if (++pages > 80) { cut = true; break; } // ~13k customers; bail rather than spin
@@ -794,7 +795,7 @@ $("#refresh").addEventListener("click", async (e) => {
     }
     total = j.total || total;
     checked += j.checked || 0; updated += j.updated || 0; failed += j.failed || 0;
-    throttlePages += j.throttled || 0; selfRef += j.self_referential || 0;
+    throttlePages += j.throttled || 0; selfRef += j.self_referential || 0; repaired += j.repaired || 0;
     if (j.backed_off) { backedOff = true; }
     if (j.throttle_hosts) for (const h of j.throttle_hosts) if (hostNotes.indexOf(h) < 0) hostNotes.push(h);
     if (!why) { const bad = (j.results || []).find((x) => x && x.ok === false); if (bad) why = (bad.customer ? bad.customer + ": " : "") + bad.error; }
@@ -817,7 +818,8 @@ $("#refresh").addEventListener("click", async (e) => {
     ? "the supplier's panel is rate-limiting us after " + throttlePages + " row(s) — wait a minute, then click again to resume"
     : throttlePages + " row(s) hit the panel's bot check and kept their old values") +
     (hostNotes.length ? " (" + hostNotes.join(", ") + ")" : ""));
-  if (selfRef) parts.push(selfRef + " row(s) have one of our own links saved as the supplier link — fix in Edit");
+  if (repaired) parts.push(repaired + " row(s) had a quota-check link saved by mistake — corrected to the supplier's link");
+  if (selfRef) parts.push(selfRef + " row(s) have one of our own links saved as the supplier link — paste the SUPPLIER's link in Edit");
   if (failed) parts.push(failed + " could not be read");
   if (why) parts.push("first one: " + why);
   toast(parts.join(" · "));
@@ -897,6 +899,9 @@ function syncCustomerType() {
   }
   $("#link-label").textContent = shared ? "Existing customer's link" : "Original supplier link";
   f.link.placeholder = shared ? "Paste the first customer's SP VPN link (or their registered supplier URL)" : "https://your-supplier/api/v1/client/subscribe?token=…";
+  $("#link-help").textContent = EDIT_ROW
+    ? "Leave blank to keep the current supplier link, or paste the SUPPLIER's link to replace it (blank on reopen — supplier links are private)."
+    : "Paste the link the SUPPLIER gave you — never one of our own customer or quota-check links.";
   $("#account-help").textContent = shared
     ? "The supplier account is inherited automatically. This customer keeps a separate payment record."
     : "Name the supplier account used by this link. Shared customers will inherit it.";
@@ -968,7 +973,12 @@ function openModal(row) {
   $("#mtitle").textContent = row ? "Edit " + (row.customer || row.label || "customer") : "Add customer";
   $("#mhelp").textContent = row ? "Update the details you use to keep this account on track." : "Create a private link and keep its billing details close by.";
   f.elements.token.value = row ? row.token : "";
-  f.elements.link.disabled = !!row;
+  // Supplier URLs are never sent to the browser, so on Edit this field is
+  // blank: leave it empty to keep the link, or paste a new SUPPLIER link to
+  // repair a row that was saved with one of our own links.
+  f.elements.link.disabled = false;
+  f.elements.link.required = !row;
+  f.elements.link.value = "";
   f.elements.customer_type.value = row?.customer_type || "individual";
   f.elements.supplier_account.value = row?.supplier_account?.name || "";
   $("#save").disabled = false;
@@ -977,8 +987,6 @@ function openModal(row) {
   if (row) {
     for (const k of ["customer", "plan", "price", "currency", "billing_cycle", "notes", "label", "account_email", "account_password", "supplier_expires", "total_gb", "used_gb"])
       if (row[k] != null && f.elements[k]) f.elements[k].value = row[k];
-  } else {
-    f.elements.link.disabled = false;
   }
   syncCustomerType();
   $("#modal").hidden = false;
@@ -1101,6 +1109,7 @@ $("#rows").addEventListener("click", async (e) => {
       const j = await response.json().catch(() => ({}));
       if (response.ok && j.ok) {
         toast(name + " — " + j.message + (j.usage_message ? " · " + j.usage_message : "") +
+          (j.resolved_supplier ? " · Quota-check link replaced with the supplier's link." : "") +
           " · Payment unchanged.", 6000);
         await load();
         // Contradiction check. The pill's report is memoised at the origin for 2
@@ -1117,7 +1126,7 @@ $("#rows").addEventListener("click", async (e) => {
       // come from the API's check result; a bare "HTTP 502" taught the owner
       // nothing about which of the two problems to fix.
       toast((j.throttled ? name + " — the supplier's panel is rate-limiting us (bot check). Nothing changed; try again in a minute."
-        : j.self_referential ? name + " — saved supplier link is our own customer link" + (j.points_at ? " (it belongs to " + j.points_at + ")" : "") + ". Edit this row and paste the SUPPLIER's link."
+        : j.self_referential ? name + " — " + (j.error || "the saved supplier link points back at this converter. Edit this row and paste the SUPPLIER's link.")
         : "Could not check " + name + ": " + (j.error || ("HTTP " + response.status))), 6000);
     } catch (err) {
       toast("Could not check " + name + ": " + err.message, 6000);

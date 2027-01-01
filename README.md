@@ -274,10 +274,28 @@ Three changes followed from that, all pinned by `test/renewal.test.mjs` [17]:
   and `sp-vpn.netlify.app`. On a domain that legitimately does both, the host tells
   you nothing — only the token does.
 
+* **A personal link from the quota-check page is repaired, not refused.** The
+  public `/` quota checker mints an anonymous `quota-page` row whose
+  `supplier_url` is the upstream link somebody pasted, and `/q/<tok>` offers
+  `/all/<brand>?t=<tok>` as "YOUR personal link". If that personal link was
+  saved as a customer's supplier link (e.g. `Bhuvaneswari — saved supplier link
+  is our own customer link (it belongs to quota-page)`), Check and Refresh now
+  follow that single hop to the real upstream URL, read its expiry/quota, and
+  save the corrected `supplier_url` on the customer row. Likewise for
+  `seller-tool` rows. A genuine customer-to-customer loop-back is still refused
+  with `422 self_referential` and `points_at` naming the customer.
+* **Edit can replace a bad supplier link.** The supplier URL itself stays
+  private and is never sent to the browser (the field opens blank); leave it
+  blank to keep the current link, or paste the SUPPLIER's subscription URL to
+  repair a row. The server validates it with the same link guard as creation
+  and clears the old expiry/quota, so an old date cannot linger against the new
+  link.
+
 So the sentence the dashboard can finally tell you is which of the four it is:
 *cut off by the platform clock* → click again; *throttled* → wait a minute;
-*your own link saved upstream* → fix the row in Edit; *supplier refused* → only then
-is it the supplier.
+*your own link saved upstream* → fixed automatically if it's an anonymous
+quota-check link, otherwise paste the SUPPLIER's link in Edit; *supplier
+refused* → only then is it the supplier.
 
 ### Is the converted link doing anything the supplier's doesn't?
 
