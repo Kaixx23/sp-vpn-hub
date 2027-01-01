@@ -5,6 +5,7 @@
 import worker from "../sp-vpn-worker.js";
 import * as store from "../token-store.js";
 import { summarise, summariseAt, cycleMonths } from "../dashboard.js";
+import { canonicalCurrency, profitOf } from "../plans.js";
 import vm from "node:vm";
 
 let failures = 0, checks = 0;
@@ -85,11 +86,11 @@ console.log("\n[1] summarise() — the renewal maths");
     { revoked: false, total_gb: 512, price: 15, currency: "RMB", billing_cycle: "monthly" }, // custom price
     { revoked: true, total_gb: 512, price: 12, currency: "RMB", billing_cycle: "monthly" },  // revoked -> no profit
     { revoked: false, total_gb: 200, price: 10, currency: "RMB", billing_cycle: "monthly" }, // unknown plan
-    { revoked: false, total_gb: 512, price: 12, currency: "USD", billing_cycle: "monthly" }, // currency mismatch
+    { revoked: false, total_gb: 512, price: 12, currency: "USD", billing_cycle: "monthly" }, // RMB-only book: a "USD" label is a mislabelled RMB price, still counts
     { revoked: false, total_gb: 512, price: 12, currency: "RMB", billing_cycle: "quarterly" }, // cycle mismatch
     { revoked: false, total_gb: 512, price: null, currency: "RMB", billing_cycle: "monthly" }, // no price
   ]);
-  ok(ps.profitMonthly === 29, `profit = 8 + 10 + 11 (custom price), rest excluded (got ${ps.profitMonthly})`);
+  ok(ps.profitMonthly === 37, `profit = 8 + 10 + 11 (custom price) + 8 (USD-labelled RMB row), rest excluded (got ${ps.profitMonthly})`);
   ok(summarise([{ revoked: false, total_gb: 200, price: 10 }]).profitMonthly === null, "no known plans -> profit null");
   ok(summarise([]).profitMonthly === null, "empty table -> profit null");
 }
@@ -148,9 +149,14 @@ console.log("\n[3] /admin/refresh — pulls live quota + expiry from the supplie
   // run-rate. The test was pinning the bug, so it is corrected rather than
   // preserved: 50 over 3 months is 16.67/month.
   ok(s.mrr === 16.67, `revenue = (15+20+15) / 3mo = 16.67 per month (got ${s.mrr})`);
-  ok(s.currency === "USD", `single currency named on the number (${s.currency})`);
-  ok(s.mixedCurrencies === false, "one currency in the book -> no blending warning");
-  ok(s.byCurrency.USD.customers === 3, `per-currency customer count (${s.byCurrency.USD.customers})`);
+  // Fixtures above were minted with currency "USD" (the old form placeholder);
+  // the book is RMB-only, so both the stored rows and every API row read RMB.
+  ok(s.currency === "RMB", `single (RMB) currency named on the number (${s.currency})`);
+  ok(s.mixedCurrencies === false, "one currency in the book -> no mixed-currency warning");
+  ok(s.byCurrency.RMB.customers === 3, `RMB customer count (${s.byCurrency.RMB.customers})`);
+  ok(s.byCurrency.USD === undefined, "no phantom USD bucket from a placeholder label");
+  ok(after.customers.every((c) => c.currency === "RMB"), "every API row carries canonical RMB");
+  ok((await store.backend().get(tokens.healthy)).currency === "RMB", "mint stored the canonical RMB, not the typed label");
   ok(s.revenue.arr === 200, `annual run-rate = 16.67 * 12 ≈ the 200 collected per 3mo cycle (got ${s.revenue.arr})`);
   ok(s.revenue.assumedMonthly === 0, "every row stated its cycle -> nothing assumed");
   const monthsRow = after.customers.find((c) => c.customer === "Ali");
@@ -356,7 +362,7 @@ console.log("\n[11] /admin/health — live pipeline health");
   ok(JSON.parse(await fresh.text()).cached === undefined, "?force=1 bypasses the cache");
 }
 
-console.log("\n[12] revenue maths — monthly-normalised, per currency");
+console.log("\n[12] revenue maths — monthly-normalised, RMB-only");
 {
   // A 12-month plan paid once must NOT count as 12 months of revenue…
   const annual = summariseAt([
@@ -372,16 +378,27 @@ console.log("\n[12] revenue maths — monthly-normalised, per currency");
   ], new Date(day(0) + "T00:00:00Z"));
   ok(mixedBook.mrr === 18, `120/12 + 8 = 18/mo in one currency (got ${mixedBook.mrr})`);
 
-  // Two currencies are not one number.
+  // This book is RMB-only. The owner reported the card showing "3 currencies"
+  // — blank, "USD" (the old form placeholder) and "RMB" buckets for what is
+  // one RMB price book. Every label variant now canonicalizes to RMB, so the
+  // variants sum into the single RMB figure instead of fragmenting it.
   const two = summariseAt([
     { revoked: false, price: 10, currency: "RMB", billing_cycle: "monthly" },
     { revoked: false, price: 8, currency: "USD", billing_cycle: "monthly" },
+    { revoked: false, price: 6, currency: "CNY", billing_cycle: "monthly" },
+    { revoked: false, price: 4, billing_cycle: "monthly" },
+    { revoked: false, price: 2, currency: "¥", billing_cycle: "monthly" },
   ], new Date(day(0) + "T00:00:00Z"));
-  ok(two.mixedCurrencies === true, "RMB + USD is reported as mixed, not summed");
-  ok(two.mrr === 0, "no blended cross-currency headline figure exists (got " + two.mrr + ")");
-  ok(two.byCurrency.RMB.mrr === 10 && two.byCurrency.USD.mrr === 8,
-    `each currency keeps its own figure (${JSON.stringify(two.revenue.currencies)})`);
-  ok(two.revenue.currencies[0] === "RMB", `biggest earner listed first (${two.revenue.currencies[0]})`);
+  ok(two.mixedCurrencies === false, "label variants are one RMB currency, not a mixed book");
+  ok(two.currency === "RMB" && two.revenue.currencies.length === 1,
+    `exactly one currency bucket (${JSON.stringify(two.revenue.currencies)})`);
+  ok(two.mrr === 30, `RMB + USD-label + CNY + blank + ¥ all sum as RMB (got ${two.mrr})`);
+  ok(two.byCurrency.RMB.customers === 5 && two.byCurrency.USD === undefined,
+    `all five rows sit in the RMB bucket (${two.byCurrency.RMB.customers} customers)`);
+  for (const label of ["RMB", "rmb", "CNY", "cny", "¥", "￥", "yuan", "Chinese Yuan", "人民币", "", "USD", null, undefined])
+    ok(canonicalCurrency(label) === "RMB", `canonicalCurrency(${JSON.stringify(label)}) === "RMB"`);
+  ok(profitOf({ total_gb: 512, price: 12, currency: "CNY", billing_cycle: "monthly" }) === 8,
+    "profit computes for a CNY-labelled RMB row (was voided by the strict label match)");
 
   // Cycle read off the plan label when billing_cycle was never filled in.
   ok(cycleMonths({ plan: "200GB / 3mo" }) === 3, "plan label '3mo' parsed");

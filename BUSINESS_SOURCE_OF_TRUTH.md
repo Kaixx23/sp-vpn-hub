@@ -211,6 +211,22 @@ and labelled the result "/ month", which overstated annual plans roughly 12x; th
 test that pinned it (`test/dashboard.test.mjs`) was corrected rather than
 preserved, so do not "restore" the old number.
 
+### Currency is RMB-only (2027-01-01)
+
+The owner pointed out the card showed "3 currencies" while the business uses
+only Chinese yuan. Root cause: the catalogue is RMB-only, but rows carried
+hand-typed labels — blank (a "(none)" bucket), `CNY`/`¥`, and `USD` from the
+form's old placeholder — so one RMB price book fragmented into phantom
+currencies (and `USD`/`CNY`-labelled rows silently earned no profit, because
+`profitOf()` matched the label string strictly). `canonicalCurrency()` in
+`plans.js` is now the single normalizer at every boundary (mint/edit save,
+API `redact()`, `summarise()` grouping, `profitOf()`, reminder money): every
+label variant reads and is stored as `RMB`, and the form defaults to RMB.
+No DB migration is needed — old rows canonicalize on read. The
+monthly-normalisation above is unchanged; only the phantom currency split
+went away. If a second currency is ever sold for real, teach
+`canonicalCurrency()` first and re-pin `test/dashboard.test.mjs` [12].
+
 
 ## Do not reintroduce removed experimental local work
 

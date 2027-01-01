@@ -274,10 +274,28 @@ Three changes followed from that, all pinned by `test/renewal.test.mjs` [17]:
   and `sp-vpn.netlify.app`. On a domain that legitimately does both, the host tells
   you nothing — only the token does.
 
+* **A personal link from the quota-check page is repaired, not refused.** The
+  public `/` quota checker mints an anonymous `quota-page` row whose
+  `supplier_url` is the upstream link somebody pasted, and `/q/<tok>` offers
+  `/all/<brand>?t=<tok>` as "YOUR personal link". If that personal link was
+  saved as a customer's supplier link (e.g. `Bhuvaneswari — saved supplier link
+  is our own customer link (it belongs to quota-page)`), Check and Refresh now
+  follow that single hop to the real upstream URL, read its expiry/quota, and
+  save the corrected `supplier_url` on the customer row. Likewise for
+  `seller-tool` rows. A genuine customer-to-customer loop-back is still refused
+  with `422 self_referential` and `points_at` naming the customer.
+* **Edit can replace a bad supplier link.** The supplier URL itself stays
+  private and is never sent to the browser (the field opens blank); leave it
+  blank to keep the current link, or paste the SUPPLIER's subscription URL to
+  repair a row. The server validates it with the same link guard as creation
+  and clears the old expiry/quota, so an old date cannot linger against the new
+  link.
+
 So the sentence the dashboard can finally tell you is which of the four it is:
 *cut off by the platform clock* → click again; *throttled* → wait a minute;
-*your own link saved upstream* → fix the row in Edit; *supplier refused* → only then
-is it the supplier.
+*your own link saved upstream* → fixed automatically if it's an anonymous
+quota-check link, otherwise paste the SUPPLIER's link in Edit; *supplier
+refused* → only then is it the supplier.
 
 ### Is the converted link doing anything the supplier's doesn't?
 
@@ -425,6 +443,32 @@ be identified. Separating access for a shared subscription is a separate, later
 task — different private Hub links do not make renewals independent while they
 point at the same supplier subscription.
 
+### Find by link ("I have a link — whose is it?")
+
+**Find by link** (next to *Find shared links* above the customer table) answers
+the reverse question: paste **any** link and it lists the saved customers
+behind it. Both forms work:
+
+- the **original supplier link** (`https://panel.example/subscribe?token=…`) —
+  matched on the complete subscription URL (parameter order is ignored, the
+  fragment is dropped), so everyone sharing that supplier account is listed;
+- a **converted SP VPN link** in any shape we mint or minted — `/all/…?t=`,
+  `/sr/…?t=`, `/q/<token>`, `/sub/<token>`, `/share/<token>` (format suffixes
+  and extra `&fmt=`/`&cn=1` parameters included), legacy base64 tokens, and
+  the same links on our other domains, since the token identifies the row.
+  The exact owner of the pasted link is highlighted ("This exact link") and
+  every other customer on the same supplier subscription is listed with them.
+
+An anonymous quota-check/seller-tool personal link resolves through to the
+customers behind the supplier link it wraps. Unknown links answer honestly
+("No customer in the book uses this link" / "no customer link with that token
+is registered here") instead of guessing. The tool is read-only (no supplier
+fetch, no writes), and neither the pasted link nor the resolved supplier URL
+is ever echoed in the response — the same safe projections as the shared-links
+scan. Backed by `POST /admin/link-lookup` (`link-lookup` logic in
+`shared-users.js`, the same resolver the shared scan uses), pinned by
+`test/link-lookup.test.mjs` and the dashboard UI test.
+
 ### Check is not Pay
 
 - **Check** on a customer reads the supplier's current expiry and quota only.
@@ -490,10 +534,11 @@ byte-identical afterwards.
 
 ### Revenue / month — what the number means
 
-The **Revenue / month** card is a *monthly run-rate*, computed per currency:
+The **Revenue / month** card is a *monthly run-rate* in the book's one
+currency — RMB (`canonicalCurrency()` in `plans.js`):
 
 ```
-mrr = Σ (price ÷ months covered by that price)      separately for RMB, USD, …
+mrr = Σ (price ÷ months covered by that price)      in RMB
 ```
 
 Previously it was `Σ price` over active customers, labelled "/ month". That
@@ -504,8 +549,15 @@ than it is:
   month were added together. A customer you gave a 12-month discount counted as
   **12× the monthly revenue** of the customer paying you every month — so the
   more loyal your book looked, the more inflated the card was.
-* **Currencies were summed.** The catalogue prices in RMB; anything typed by hand
-  may be USD, VND, or nothing at all. `RMB 10 + USD 8 = 18` is not money.
+* **Currencies were summed — then fragmented.** The book is RMB-only (the
+  catalogue prices and costs are RMB), but rows carried whatever label was
+  typed by hand: `RMB`, `CNY`, `¥`, blank, even `USD` from the form's old
+  placeholder. Summing those as if they were different monies was wrong
+  twice over: first everything was added together at face value, then the
+  "fix" kept them apart and the card showed **"3 currencies"** for one RMB
+  price book. Now every label canonicalizes to RMB at each boundary (save,
+  API output, revenue, profit, reminders), so the variants are one figure.
+  An old row needs no migration — it reads as RMB the moment it is loaded.
 
 The period comes from `billing_cycle`, and failing that from the plan label —
 `200GB / 3mo`, `512GB 一年`, `包月`, `quarterly`, `30天` all parse
@@ -514,8 +566,8 @@ hidden:
 
 | You see | It means |
 |---|---|
-| `RMB 10 · monthly-normalised, before costs` | one currency, safe to read as a number |
-| `2 currencies` + `RMB 10 · USD 8 · not summed` | the book is mixed; fix it by setting a currency on every row, there is deliberately no total |
+| `RMB 10 · monthly-normalised, before costs` | the single RMB figure, safe to read as a number |
+| *(was: `3 currencies`)* | blank/`CNY`/`¥`/`USD`-labelled rows used to fragment into phantom buckets; all canonicalize to RMB now |
 | `1 row priced with no billing cycle (assumed monthly)` | that price was **not** monthly-checked; open the row and set the cycle |
 
 A row whose period is unknown is **assumed monthly** — that is what this catalogue
@@ -528,9 +580,10 @@ supplier expiry is inside 30 days or already overdue: what actually disappears i
 nobody chases anyone. Revoked and system-generated rows are excluded from all of
 it, as they are from customer counts.
 
-Profit is untouched by this, and for a reason worth knowing: `profitOf()` in
-`plans.js` returns `null` unless the row's currency **and** billing cycle match the
-catalogue, so it was never able to make the mistake the revenue card made.
+Profit follows the same canonicalization: `profitOf()` in `plans.js` returns
+`null` unless the row's (canonical) currency **and** billing cycle match the
+catalogue. Before canonicalization, a `CNY`- or `USD`-labelled RMB row silently
+contributed **no profit at all** — the strict label match voided real margin.
 
 ## Reminders
 
@@ -542,7 +595,7 @@ arrived two weeks late.
 
 ```
 ⏳ Bao Nguyen — expires in 5 days (2026-09-01).
-Plan: 200GB / 1 month · USD 8.00
+Plan: 200GB / 1 month · RMB 8.00
 Quota: 15.6 / 200 GB left
 Paid until: 2026-09-07
 ```
@@ -606,6 +659,7 @@ Everything from `sp-global` works unchanged, plus:
 | `/admin/shared-link` | POST | `link=` → find the original customer's supplier account without returning its secret URL/password |
 | `/admin/shared-users` | GET | Read-only groups of customers sharing one supplier subscription (groups with ≥2 active records); `Cache-Control: no-store` |
 | `/admin/shared-users?token=<customer-token>` | GET | One customer's group, including unique/revoked records and `Needs review` warnings. 404 unknown/non-customer token, 400 empty token, 405 + `Allow: GET` for other methods |
+| `/admin/link-lookup` | POST | `link=` (original supplier link, any converted shape, legacy token or bare token) → the saved customers behind it, with the exact owner marked. Read-only; the pasted/resolved supplier URL is never echoed. See *Find by link* |
 | `/admin/reminders` | GET | Reminder history (kind, date, message text) |
 | `/admin/reminders` | POST | Run a reminder pass now |
 | `/admin/reminders/run` | GET | Same, as a GET — for platform crons |
@@ -957,7 +1011,7 @@ Then open `http://localhost:8787/admin` (dashboard) or `/tool` (the seller tool)
 Mint a link from the command line:
 
 ```bash
-curl -d "link=https://YOUR-SUPPLIER&customer=Ali&plan=200GB/3mo&price=15&currency=USD" \
+curl -d "link=https://YOUR-SUPPLIER&customer=Ali&plan=200GB/3mo&price=15&currency=RMB" \
      localhost:8787/admin/mint
 ```
 
@@ -987,6 +1041,7 @@ which is its own small argument for reading them from the run, not the README.)
 - `test/customer-accounts.test.mjs` — shared account/credential inheritance, payment isolation across checks and reminders, additive migrations and concurrent SQL updates.
 - `test/dashboard-ui.test.mjs` — real client/worker interaction: original + shared customer creation, Pay/cancel/retry/Mark unpaid, safe account display and filtering.
 - `test/shared-users.test.mjs` — the read-only shared-link finder: complete-URL matching (including rows mislabeled Individual), same-host/different-token separation, nested/copied/legacy Hub-link resolution, revoked/rotated/generated record handling, missing/cyclic/too-deep chains, leak and no-write/no-network guarantees, HTTP status semantics, and the real dashboard dialog (filter independence, escaping, hidden-on-load, retry, stale replies, Escape and focus restore).
+- `test/link-lookup.test.mjs` — *Find by link*: original supplier links (including reordered query parameters), every converted-link shape `/all` `/sr` `/q` `/sub` `/share` on any domain, legacy base64 tokens, bare tokens, quota-page chains, unknown/garbage input, and the no-echo/no-write/no-fetch guarantees.
 - `test/renewal.test.mjs` — **223 checks**: per-customer Renew / Check (changed
   vs unchanged expiry), usage increase / unchanged / reset, no delta on the
   first check, failed checks overwriting nothing, the global refresh still

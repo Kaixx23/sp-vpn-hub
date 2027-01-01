@@ -243,7 +243,10 @@ function buildGroups(rows, serviceHost, nowMs, selectedToken = null) {
     };
   });
 
-  return { reports, unresolved, customers };
+  // groupsByKey stays internal: its keys ARE normalized supplier URLs, which
+  // must never be serialized. Callers above pick only reports/unresolved;
+  // lookupCustomersByLink below uses the map in-process and emits projections.
+  return { reports, unresolved, customers, groupsByKey: groups };
 }
 
 const warningsOf = (unresolved) => unresolved.map((u) =>
@@ -304,5 +307,195 @@ export function sharedUsersForToken(rows, serviceHost, token, options = {}) {
     unresolved: selectedUnresolved ? [selectedUnresolved] : [],
     warnings: selectedUnresolved ? warningsOf([selectedUnresolved]) : [],
     note: SHARED_USERS_NOTE,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// LINK LOOKUP — "I have a link; whose is it?"
+//
+// Paste-any-link discovery for the dashboard's Find-by-link tool. Accepts the
+// supplier's ORIGINAL subscription URL, any of our CONVERTED links
+// (/all/…?t=, /sr/…?t=, /q/<t>, /sub/<t>, /share/<t>, legacy base64 tokens,
+// on any of our domains — the token is the proof), a bare converted-link
+// token, or a direct node link. Returns every saved customer record backed
+// by the same underlying supplier subscription, with the row the pasted
+// converted link points at marked `exact`.
+//
+// Pure and read-only like the scans above: no fetch, no writes. The pasted
+// link and the resolved supplier URL are NEVER echoed in the result — the
+// response carries only the safe member/account projections used elsewhere.
+// ---------------------------------------------------------------------------
+
+export const LINK_LOOKUP_NOTE =
+  "This only searches links already saved in the dashboard book. Someone who was sent a copied link but never added here cannot be identified.";
+
+const linkLookupError = (message, status = 400) =>
+  Object.assign(new Error(message), { status });
+
+// Query-parameter order carries no meaning in a subscription URL, so a pasted
+// original link still matches when the panel hands it back reordered. Buckets
+// are keyed by supplierKey (order-sensitive), hence this canonical form.
+function canonicalLinkKey(key) {
+  try {
+    const u = new URL(key);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return key;
+    u.hash = "";
+    const params = [...u.searchParams.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+    u.search = new URLSearchParams(params).toString();
+    return u.href;
+  } catch (e) { return key; }
+}
+
+/**
+ * Resolve a pasted link (original or converted) to the customer records it
+ * belongs to. Throws a status-400 Error for empty/malformed input; an
+ * unrecognized-but-valid link is a successful lookup with zero customers.
+ */
+export function lookupCustomersByLink(rows, serviceHost, input, options = {}) {
+  const nowMs = options.now instanceof Date ? options.now.getTime() : Date.now();
+  const allRows = Array.isArray(rows) ? rows : [];
+  const byToken = new Map(allRows.map((r) => [r.token, r]));
+
+  // A pasted message may carry surrounding text/lines; a subscription URL
+  // never contains whitespace, so the first token is the link itself.
+  const raw = String(input || "").trim().split(/\s+/).filter(Boolean)[0] || "";
+  if (!raw) {
+    throw linkLookupError("Paste a link to look up — an original supplier link or one of our converted links.");
+  }
+
+  let kind = null;
+  let matchedToken = null;
+  let exactRow = null;
+  let targetKeys = [];
+  let targetHost = null;
+  let unknownToken = false;
+  let hubToken = isOpaque(raw) ? raw : null;
+
+  if (!hubToken) {
+    let parsed = null;
+    try { parsed = new URL(raw); } catch (e) { parsed = null; }
+    if (!parsed) {
+      throw linkLookupError("That does not look like a link. Paste the supplier's original link or one of our converted SP VPN links.");
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      // A direct node link (vless://…, ss://…) or its stored "direct:…" form.
+      kind = "direct";
+      targetKeys = [raw, "direct:" + raw];
+      targetHost = "direct-node-list";
+    } else {
+      const ref = recognizeHubRef(raw, serviceHost, byToken);
+      if (ref && ref.kind === "ref") {
+        hubToken = ref.token;
+      } else if (ref && ref.kind === "legacy") {
+        kind = "legacy";
+        targetKeys = [ref.url];
+        try { targetHost = new URL(ref.url).host || null; } catch (e) { targetHost = null; }
+      } else if (ref && ref.kind === "missing") {
+        kind = "converted";
+        unknownToken = true;
+      } else if (ref && ref.kind === "invalid") {
+        throw linkLookupError("That converted link is missing its customer token (the ?t=… part). Paste the full link you were sent.");
+      } else {
+        kind = "original";
+        targetKeys = [raw];
+        targetHost = parsed.host || null;
+      }
+    }
+  }
+
+  // A converted link (or bare token) names one stored row. Follow that row to
+  // its underlying supplier subscription — an anonymous quota-check/seller-tool
+  // row's "supplier_url" IS the original link somebody pasted, so its customers
+  // are whoever shares that subscription.
+  let exactUnresolved = null;
+  if (hubToken) {
+    exactRow = byToken.get(hubToken) || null;
+    if (!exactRow) {
+      kind = "converted";
+    } else {
+      matchedToken = hubToken;
+      kind = isGeneratedRow(exactRow)
+        ? (exactRow.label === "seller-tool" ? "seller-tool" : "quota-check")
+        : "converted";
+      const resolved = resolveRow(exactRow, byToken, serviceHost);
+      if (resolved.ok) {
+        targetKeys = [resolved.key];
+        targetHost = resolved.host || targetHost;
+      } else {
+        exactUnresolved = {
+          token: exactRow.token,
+          name: displayName(exactRow),
+          revoked: !!exactRow.revoked,
+          reason: resolved.reason,
+          reason_detail: UNRESOLVED_REASONS[resolved.reason] || UNRESOLVED_REASONS["invalid-link"],
+        };
+      }
+    }
+  }
+
+  const { unresolved, groupsByKey } = buildGroups(allRows, serviceHost, nowMs, matchedToken);
+  const wanted = new Set(targetKeys.map(canonicalLinkKey));
+  const memberRows = [];
+  let bucketHost = null;
+  for (const [key, bucket] of groupsByKey) {
+    if (!wanted.has(canonicalLinkKey(key))) continue;
+    bucketHost = bucket.host || bucketHost;
+    for (const m of bucket.active) memberRows.push(m.row);
+    for (const m of bucket.revoked) memberRows.push(m.row);
+  }
+
+  // The exact row's own subscription may be unresolvable (e.g. it still points
+  // at an empty quota-check record). The pasted link still belongs to that
+  // customer, so show them — flagged, never silently dropped.
+  if (!memberRows.length && exactRow && !isGeneratedRow(exactRow)) {
+    memberRows.push(exactRow);
+    exactUnresolved = exactUnresolved ||
+      unresolved.find((u) => u.token === exactRow.token) || null;
+  }
+
+  const customers = memberRows
+    .map((row) => ({ ...memberOf(row, nowMs, matchedToken), exact: row.token === matchedToken }))
+    .sort((a, b) =>
+      (b.exact - a.exact) ||
+      (a.revoked - b.revoked) ||
+      a.name.localeCompare(b.name));
+  const activeCount = customers.filter((c) => !c.revoked).length;
+
+  let unmatchedReason = null;
+  let detail = null;
+  if (!customers.length) {
+    if (kind === "converted" && (hubToken || unknownToken) && !exactRow) {
+      unmatchedReason = "unknown-token";
+      detail = "No customer link with that token is registered here — it may have been rotated or deleted, or minted by a different deployment.";
+    } else if (exactRow && isGeneratedRow(exactRow)) {
+      unmatchedReason = "unresolvable";
+      detail = "This anonymous generated link has no supplier link behind it in the book, so there is no customer to match. Paste the supplier's original link instead.";
+    } else {
+      unmatchedReason = "no-match";
+      detail = "No customer in the book uses this link. If it is a new supplier link, add the customer first and it will show up here.";
+    }
+  } else if (exactUnresolved) {
+    detail = displayName(exactRow) + "'s saved supplier link could not be resolved: " +
+      exactUnresolved.reason_detail + " Edit that row to paste the SUPPLIER's link.";
+  }
+
+  return {
+    ok: true,
+    kind,
+    matched_token: matchedToken,
+    matched_customer: exactRow && !isGeneratedRow(exactRow) ? displayName(exactRow) : null,
+    generated: !!(exactRow && isGeneratedRow(exactRow)),
+    account: customers.length
+      ? accountOf(memberRows.map((row) => ({ row })), targetHost || bucketHost)
+      : null,
+    customers,
+    active_count: activeCount,
+    revoked_count: customers.length - activeCount,
+    count: customers.length,
+    unresolved: exactUnresolved ? [exactUnresolved] : [],
+    unmatched_reason: unmatchedReason,
+    detail,
+    note: LINK_LOOKUP_NOTE,
   };
 }

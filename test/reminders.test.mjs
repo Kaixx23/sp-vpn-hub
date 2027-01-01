@@ -62,7 +62,7 @@ console.log("\n[3] messageFor() — the text a human actually reads");
   const m = messageFor("expiry_7", row, 5);
   ok(m.includes("Bao Nguyen"), "names the customer");
   ok(m.includes("5 days"), "states the real day count");
-  ok(m.includes("USD 8.00"), "shows what they pay");
+  ok(m.includes("RMB 8.00"), "shows what they pay, in the book's canonical RMB (fixture label is the old USD placeholder)");
   ok(m.includes("15.6 / 200 GB left"), `shows quota (${(200 - 184.4).toFixed(1)} GB left)`);
   ok(messageFor("expired", { ...row, supplier_expires: day(-4) }, -4).includes("EXPIRED 4 days ago"), "expired says how long ago");
   ok(messageFor("unknown", { customer: "X" }, null).includes("Refresh quota"), "unknown tells you what to do about it");

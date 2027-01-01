@@ -17,8 +17,8 @@ import {
 } from "./token-store.js";
 import { dashboardPage, summarise, isSystemGeneratedRow, cycleMonths } from "./dashboard.js";
 import { customerType, validCustomerType, supplierKey, supplierHost, supplierAccounts, resolveCustomerLink, validPaidUntil } from "./customer-accounts.js";
-import { sharedUsersReport, sharedUsersForToken } from "./shared-users.js";
-import { PLAN_CATALOG, profitOf } from "./plans.js";
+import { sharedUsersReport, sharedUsersForToken, lookupCustomersByLink } from "./shared-users.js";
+import { PLAN_CATALOG, profitOf, canonicalCurrency } from "./plans.js";
 import { checkCustomerRow, usageKind, usageMessage } from "./renewal.js";
 import { runRemindersFromEnv } from "./reminders.js";
 import {
@@ -1281,7 +1281,10 @@ const redact = (r, accounts = supplierAccounts([r])) => ({
   supplier_account: accounts.get(supplierKey(r.supplier_url)) || null,
   plan: r.plan || null,
   price: r.price ?? null,
-  currency: r.currency || null,
+  // RMB-only book: canonicalize on the way out so legacy labels (blank,
+  // "CNY", "USD" placeholder) read as RMB in the dashboard/API immediately,
+  // with no database migration.
+  currency: canonicalCurrency(r.currency),
   billing_cycle: r.billing_cycle || null,
   paid_until: r.paid_until || null,
   notes: r.notes || null,
@@ -1531,6 +1534,18 @@ export default {
             return json({ error: e.status ? e.message : "Could not look up the supplier account." }, e.status || 500);
           }
         }
+        if (path === "/admin/link-lookup") {
+          // "I have a link — whose is it?" Accepts the supplier's original
+          // link or any converted link and answers with the saved customer
+          // records behind it. Read-only, and the pasted link / resolved
+          // supplier URL are never echoed back.
+          try {
+            const result = lookupCustomersByLink(await storeList(), host, data.link);
+            return json(result, 200, { "Cache-Control": "no-store" });
+          } catch (e) {
+            return json({ error: e.status ? e.message : "Could not look up that link." }, e.status || 500);
+          }
+        }
         if (path === "/admin/shared-users") {
           // Discovery is read-only and GET-based; never accept a POST body here.
           return json({ error: "Shared-user discovery supports GET only." }, 405, { Allow: "GET", "Cache-Control": "no-store" });
@@ -1563,7 +1578,7 @@ export default {
             supplier_account: type === "shared" ? source.sourceRow?.supplier_account || null : txt(data.supplier_account) || source.sourceRow?.supplier_account || null,
             plan: txt(data.plan),
             price: num(data.price),
-            currency: txt(data.currency),
+            currency: canonicalCurrency(data.currency),
             billing_cycle: txt(data.billing_cycle),
             notes: txt(data.notes),
             account_email: type === "shared" ? source.sourceRow?.account_email || null : txt(data.account_email),
@@ -1605,8 +1620,35 @@ export default {
           for (const k of ["customer", "customer_type", "plan", "currency", "billing_cycle", "notes", "label"]) {
             if (data[k] !== undefined) patchObj[k] = data[k] ? String(data[k]).trim().slice(0, 200) : null;
           }
+          // RMB-only book: whatever label was typed ("CNY", "USD", blank…),
+          // the stored currency is RMB. See canonicalCurrency in plans.js.
+          if ("currency" in patchObj) patchObj.currency = canonicalCurrency(data.currency);
           if (data.price !== undefined) patchObj.price = data.price === "" ? null : Number(data.price);
           if (data.revoked !== undefined) patchObj.revoked = data.revoked === "1";
+          // Deliberate supplier-link repair. The field is blank on ordinary
+          // edits — supplier URLs are private and never sent to the browser —
+          // so pasting a link here replaces THIS row's saved subscription.
+          const newLink = String(data.link || "").trim();
+          if (newLink) {
+            const type = data.customer_type || customerType(cur);
+            let source;
+            try { source = resolveCustomerLink(newLink, host, rows, type); }
+            catch (e) {
+              const ours = /customer link|shared link|dashboard page/i.test(e.message || "");
+              return json({
+                error: ours
+                  ? "That is one of our own customer or quota-check links — paste the link the SUPPLIER gave you."
+                  : (e.status ? e.message : "Could not read that supplier link."),
+              }, e.status || 400);
+            }
+            if (supplierKey(source.supplierUrl) !== supplierKey(cur.supplier_url)) {
+              patchObj.supplier_url = source.supplierUrl;
+              // Quota and expiry belong to the old supplier link, so clear
+              // them rather than show a stale date against the new one.
+              for (const k of ["supplier_expires", "total_gb", "used_gb", "prev_used_gb", "usage_delta_gb", "checked_at"])
+                patchObj[k] = null;
+            }
+          }
           // An account name belongs to the supplier link. Renaming it on the
           // original customer also updates its shared customers, not billing.
           if ((data.customer_type || customerType(cur)) === "individual") {
@@ -1848,7 +1890,8 @@ export default {
         });
       }
       if (path === "/admin/refresh") {
-        const rows = (await storeList()).filter((r) => !r.revoked && !isSystemGeneratedRow(r));
+        const all = await storeList();
+        const rows = all.filter((r) => !r.revoked && !isSystemGeneratedRow(r));
         // Bounded parallelism: the supplier panel must not see a burst of 50
         // concurrent fetches just because you opened the dashboard.
         const CONC = 6;
@@ -1860,10 +1903,12 @@ export default {
         // the worst case is that somebody gets checked twice.
         const after = Math.min(nInt(url.searchParams.get("after"), 0), rows.length);
         const deadline = Date.now() + budget;
-        // token -> { customer } for the loop-back guard: a saved supplier link
-        // carrying one of THESE tokens is a customer's own link, on any domain.
-        const knownTokens = new Map(rows.map((r) => [String(r.token).toLowerCase(), { customer: r.customer || r.label || null }]));
-        let updated = 0, failed = 0, throttled = 0, cursor = after, batches = 0, backed_off = false;
+        // token -> row for the loop-back guard: a saved supplier link carrying
+        // one of THESE tokens is one of our own links, on any domain. Include
+        // generated rows so a quota-page / seller-tool personal link resolves
+        // to its upstream supplier instead of looking like an unknown token.
+        const knownTokens = new Map(all.map((r) => [String(r.token).toLowerCase(), r]));
+        let updated = 0, failed = 0, throttled = 0, cursor = after, batches = 0, backed_off = false, repaired = 0;
         const throttleByHost = new Map(); // host -> rows it challenged this request
         // Shared packages are the norm here — several customers sit on ONE supplier
         // subscription — so a per-ROW fetch asks the panel the same question up to
@@ -1914,9 +1959,11 @@ export default {
               return;
             }
             updated++;
+            if (out.resolved_supplier) repaired++;
             results.push({
               ...base,
               ok: true,
+              resolved_supplier: !!out.resolved_supplier,
               renewed: out.expiryChanged,
               marked_paid: out.markedPaid,
               paid_until: out.paidUntil,
@@ -1957,6 +2004,7 @@ export default {
           // point at one supplier account instead of "the supplier"
           throttle_hosts: [...throttleByHost.entries()].filter(([, n]) => n >= 1).map(([h, n]) => h + " ×" + n),
           self_referential: results.filter((x) => x.self_referential).length,
+          repaired,
           renewed: results.filter((x) => x.ok && x.renewed).length,
           marked_paid: results.filter((x) => x.ok && x.marked_paid).length,
           results,
@@ -1978,7 +2026,7 @@ export default {
           if (!cur) return json({ ok: false, token: t, error: "unknown token" }, 404);
           const out = await checkCustomerRow(cur, {
             fetchSubscription, quotaSummary, updateRow: storeUpdate, selfHost: host,
-            knownTokens: new Map(rows.map((r) => [String(r.token).toLowerCase(), { customer: r.customer || r.label || null }])),
+            knownTokens: new Map(rows.map((r) => [String(r.token).toLowerCase(), r])),
           });
           // A failed check writes nothing — the row keeps its previous expiry,
           // quota and usage delta. `throttled` / `self_referential` ride along so
@@ -1989,11 +2037,13 @@ export default {
               ok: false, token: t, error: out.error,
               throttled: !!out.throttled, self_referential: !!out.self_referential,
               points_at: out.points_at || null,
+              generated: !!out.generated,
             }, out.code);
           }
           return json({
             ok: true,
             token: t,
+            resolved_supplier: !!out.resolved_supplier,
             renewed: out.expiryChanged,
             expiryChanged: out.expiryChanged,
             expiry: out.row.supplier_expires ?? null,

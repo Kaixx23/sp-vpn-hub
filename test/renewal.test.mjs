@@ -687,6 +687,68 @@ console.log("\n[17] a rate limit is not an outage; a loop-back link is not a sup
     ok(isThrottleResponse(...args) === want, `isThrottleResponse(${label}) → ${want}`);
 }
 
+// ---------------------------------------------------------------------------
+console.log("\n[18] a quota-page / seller-tool personal link saved as the supplier link");
+{
+  // "Bhuvaneswari" was saved with the "YOUR personal link" from the public
+  // quota-check page (POST / mints an anonymous quota-page row holding the
+  // real upstream URL). Checking expiry must follow that ONE hop, not refuse
+  // it with "it belongs to quota-page".
+  const panelUrl = "https://panel.example/sub?who=Bhuvaneswari";
+  setPanel("Bhuvaneswari", 2, 3, 512, day(19));
+  const qtok = await store.mint(panelUrl, "quota-page");
+  const bhuv = await mint("Bhuvaneswari", { customer: "Bhuvaneswari" });
+  await store.updateRow(bhuv, { supplier_url: HOST + "/all/SP%20VPN?t=" + qtok });
+
+  let selfFetches = 0;
+  const inner = globalThis.fetch;
+  globalThis.fetch = async (u, i) => {
+    if (String(u).includes(qtok)) selfFetches++;
+    return inner(u, i);
+  };
+  const r = await get("/admin/link/" + bhuv + "?action=check");
+  globalThis.fetch = inner;
+  const j = JSON.parse(await r.text());
+  ok(r.status === 200 && j.ok === true, `Check succeeds instead of the old self-referential 422 (got ${r.status})`);
+  ok(j.resolved_supplier === true, "the response says the saved link was repaired");
+  ok(selfFetches === 0, `and it never fetched our own /all link (${selfFetches})`);
+  ok((await store.backend().get(bhuv)).supplier_url === panelUrl, "the customer row now stores the real supplier URL");
+  ok((await rowOf(bhuv)).supplier_expires === day(19), `expiry came from the supplier (${(await rowOf(bhuv)).supplier_expires})`);
+
+  // Same repair through the global sweep, on a fresh row minted by the seller tool.
+  const stoolPanel = "https://panel.example/sub?who=SellerToolCustomer";
+  setPanel("SellerToolCustomer", 1, 1, 512, day(27));
+  const stool = await store.mint(stoolPanel, "seller-tool");
+  const stRow = await mint("SellerToolCustomer", { customer: "SellerToolCustomer" });
+  await store.updateRow(stRow, { supplier_url: HOST + "/sub/" + stool });
+  const sweep = await jget("/admin/refresh");
+  const stResult = sweep.results.find((x) => x.token === stRow);
+  ok(sweep.repaired >= 1 && stResult.ok === true && stResult.resolved_supplier === true,
+    `global refresh repaired the anonymous link (repaired ${sweep.repaired})`);
+  ok((await store.backend().get(stRow)).supplier_url === stoolPanel, "sweep persisted the real supplier URL too");
+  ok(sweep.results.find((x) => x.token === stRow).supplier_expires === day(27), "sweep read the real expiry");
+
+  // An anonymous quota-check row with no upstream to follow is still refused,
+  // and no longer claims the link "belongs to quota-page" as if it were a person.
+  const emptyQ = await store.mint("", "quota-page");
+  const broken = await mint("Broken", { customer: "Broken" });
+  await store.updateRow(broken, { supplier_url: HOST + "/all/SP VPN?t=" + emptyQ });
+  const rb = await get("/admin/link/" + broken + "?action=check");
+  const jb = JSON.parse(await rb.text());
+  ok(rb.status === 422 && jb.self_referential === true, "an unresolvable anonymous link is still refused");
+  ok(jb.points_at === null && jb.generated === true, "…and is not reported as belonging to a customer named quota-page");
+  ok(/anonymous quota-check/i.test(jb.error || "") && /SUPPLIER/i.test(jb.error || ""),
+    `…with words that name the real fix (${jb.error})`);
+
+  // A loop-back to another real customer's link is still refused by name.
+  const other = await mint("Other", { customer: "OtherCustomer" });
+  await store.updateRow(broken, { supplier_url: HOST + "/all/SP VPN?t=" + other });
+  const rc = await get("/admin/link/" + broken + "?action=check");
+  const jc = JSON.parse(await rc.text());
+  ok(rc.status === 422 && jc.self_referential === true && jc.points_at === "OtherCustomer",
+    `a customer-to-customer loop-back is still refused and named (${jc.points_at})`);
+}
+
 console.log("\n" + "─".repeat(70));
 if (failures) { console.log(`❌ ${failures} of ${checks} checks FAILED`); process.exit(1); }
 console.log(`🎉 ALL ${checks} CHECKS PASSED`);
